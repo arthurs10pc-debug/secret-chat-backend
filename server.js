@@ -1523,7 +1523,8 @@ const activeBuddySchedule = {
   intervalTimer: null,
   slotTimers: [],
   reminderType: 'water',
-  customMessage: ''
+  customMessage: '',
+  lastTriggeredReminder: null
 };
 
 function parseIstDateTimeMs(rawStr) {
@@ -1546,6 +1547,7 @@ function broadcastBuddyReminder({ reminderType = 'water', customMessage = '', tr
     customMessage: cleanMsg,
     timestamp: Date.now()
   };
+  activeBuddySchedule.lastTriggeredReminder = payload;
   io.emit('buddy_reminder_broadcast', payload);
 
   const defaultBody = cleanType === 'medicine'
@@ -2546,6 +2548,13 @@ io.on('connection', (socket) => {
       });
     } catch (e) {
       console.warn('Initial daily task sync error:', e);
+    }
+
+    if (
+      activeBuddySchedule.lastTriggeredReminder &&
+      (Date.now() - activeBuddySchedule.lastTriggeredReminder.timestamp) < 30000
+    ) {
+      socket.emit('buddy_reminder_broadcast', activeBuddySchedule.lastTriggeredReminder);
     }
   });
 
