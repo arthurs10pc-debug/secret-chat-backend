@@ -1517,6 +1517,59 @@ app.post('/api/daily-tasks/submit', async (req, res) => {
   }
 });
 
+// --- BOTH-SIDE ANIMATED REMINDER ENGINE (DARSH + DORA) ---
+const activeBuddySchedule = {
+  intervalMinutes: 0,
+  intervalTimer: null,
+  slotTimers: [],
+  reminderType: 'water',
+  customMessage: ''
+};
+
+function parseIstDateTimeMs(rawStr) {
+  if (!rawStr || typeof rawStr !== 'string') return null;
+  const trimmed = rawStr.trim();
+  if (!trimmed) return null;
+  // datetime-local gives "YYYY-MM-DDTHH:mm" without timezone; treat as IST (+05:30)
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  const isoStr = hasTz ? trimmed : `${trimmed}:00+05:30`;
+  const ms = new Date(isoStr).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function broadcastBuddyReminder({ reminderType = 'water', customMessage = '', triggerId = null }) {
+  const cleanType = reminderType === 'medicine' ? 'medicine' : 'water';
+  const cleanMsg = typeof customMessage === 'string' ? customMessage.trim() : '';
+  const payload = {
+    triggerId: triggerId || `buddy_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    reminderType: cleanType,
+    customMessage: cleanMsg,
+    timestamp: Date.now()
+  };
+  io.emit('buddy_reminder_broadcast', payload);
+
+  const defaultBody = cleanType === 'medicine'
+    ? '💊 Time to take your medicine!'
+    : '💧 Time to drink water!';
+  sendWebPushNotification({
+    title: cleanType === 'medicine' ? '💊 Medicine Reminder' : '💧 Water Reminder',
+    body: cleanMsg || defaultBody,
+    targetRole: 'user',
+    data: { type: 'buddy_reminder', reminderType: cleanType }
+  });
+  return payload;
+}
+
+app.post('/api/buddy-reminder/trigger', (req, res) => {
+  try {
+    const { reminderType, customMessage, triggerId } = req.body || {};
+    const payload = broadcastBuddyReminder({ reminderType, customMessage, triggerId });
+    return res.json({ success: true, ...payload });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.post('/api/daily-tasks/slots/save', async (req, res) => {
   try {
     const slot = req.body;
@@ -3937,6 +3990,99 @@ io.on('connection', (socket) => {
 
     broadcastUsersDirectory();
     io.emit('user_permanently_deleted', { email: cleanEmail, timestamp: Date.now() });
+  });
+
+  socket.on('buddy_reminder_trigger', (data, ack) => {
+    try {
+      if (!isSocketAdmin(socket, data)) {
+        if (typeof ack === 'function') ack({ success: false, error: 'Admin only' });
+        return;
+      }
+      const payload = broadcastBuddyReminder(data || {});
+      if (typeof ack === 'function') ack({ success: true, ...payload });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ success: false, error: err.message });
+    }
+  });
+
+  socket.on('buddy_reminder_schedule', (data, ack) => {
+    try {
+      if (!isSocketAdmin(socket, data)) {
+        if (typeof ack === 'function') ack({ success: false, error: 'Admin only' });
+        return;
+      }
+      const { reminderType = 'water', customMessage = '', intervalMinutes, time1, time2 } = data || {};
+      const cleanType = reminderType === 'medicine' ? 'medicine' : 'water';
+      const cleanMsg = typeof customMessage === 'string' ? customMessage.trim() : '';
+
+      if (typeof intervalMinutes === 'number') {
+        if (activeBuddySchedule.intervalTimer) {
+          clearInterval(activeBuddySchedule.intervalTimer);
+          activeBuddySchedule.intervalTimer = null;
+        }
+        activeBuddySchedule.intervalMinutes = intervalMinutes > 0 ? intervalMinutes : 0;
+        activeBuddySchedule.reminderType = cleanType;
+        activeBuddySchedule.customMessage = cleanMsg;
+
+        if (intervalMinutes > 0) {
+          activeBuddySchedule.intervalTimer = setInterval(() => {
+            broadcastBuddyReminder({
+              reminderType: activeBuddySchedule.reminderType,
+              customMessage: activeBuddySchedule.customMessage
+            });
+          }, intervalMinutes * 60 * 1000);
+        }
+
+        io.emit('buddy_schedule_status', {
+          intervalMinutes: activeBuddySchedule.intervalMinutes,
+          reminderType: cleanType
+        });
+      }
+
+      const scheduledTimes = [];
+      [time1, time2].forEach((rawTime) => {
+        const targetMs = parseIstDateTimeMs(rawTime);
+        if (targetMs && targetMs > Date.now() && (targetMs - Date.now()) < 48 * 60 * 60 * 1000) {
+          const delay = targetMs - Date.now();
+          const timerId = setTimeout(() => {
+            broadcastBuddyReminder({ reminderType: cleanType, customMessage: cleanMsg });
+          }, delay);
+          activeBuddySchedule.slotTimers.push(timerId);
+          scheduledTimes.push(rawTime);
+        }
+      });
+
+      if (typeof ack === 'function') {
+        ack({
+          success: true,
+          intervalMinutes: activeBuddySchedule.intervalMinutes,
+          scheduledTimes
+        });
+      }
+    } catch (err) {
+      if (typeof ack === 'function') ack({ success: false, error: err.message });
+    }
+  });
+
+  socket.on('send_assistant_alert', (data) => {
+    if (!isSocketAdmin(socket, data)) return;
+    io.emit('receive_assistant_alert', {
+      text: (data && data.text) || '',
+      timestamp: Date.now()
+    });
+  });
+
+  socket.on('schedule_bubble_alert', (data) => {
+    if (!isSocketAdmin(socket, data)) return;
+    const { reminderType = 'water', text = '', time1, time2 } = data || {};
+    [time1, time2].forEach((rawTime) => {
+      const targetMs = parseIstDateTimeMs(rawTime);
+      if (targetMs && targetMs > Date.now() && (targetMs - Date.now()) < 48 * 60 * 60 * 1000) {
+        setTimeout(() => {
+          broadcastBuddyReminder({ reminderType, customMessage: text });
+        }, targetMs - Date.now());
+      }
+    });
   });
 
   socket.on('disconnect', () => {
