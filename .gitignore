@@ -1,3 +1,5 @@
 node_modules/
 .env
 love_balance_state.json
+chat_history_state.json
+daily_submissions_state.json

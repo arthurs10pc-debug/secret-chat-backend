@@ -48,6 +48,8 @@ const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://het:het123@cluster0.mo
 
 // --- REAL-TIME SERVER-SIDE LOVE BALANCE & WISHES PERSISTENCE ---
 const LOVE_STATE_FILE = path.join(__dirname, 'love_balance_state.json');
+const CHAT_STATE_FILE = path.join(__dirname, 'chat_history_state.json');
+const SUBMISSIONS_STATE_FILE = path.join(__dirname, 'daily_submissions_state.json');
 
 // --- WEB PUSH NOTIFICATIONS ENGINE ---
 let webpush = null;
@@ -536,6 +538,26 @@ messageSchema.index({ room: 1, isSeen: 1 });
 const Message = mongoose.model('Message', messageSchema);
 const memoryMessages = [];
 
+try {
+  if (fs.existsSync(CHAT_STATE_FILE)) {
+    const parsedMsgs = JSON.parse(fs.readFileSync(CHAT_STATE_FILE, 'utf8'));
+    if (Array.isArray(parsedMsgs)) {
+      memoryMessages.push(...parsedMsgs.slice(-150));
+    }
+  }
+} catch (e) {}
+
+let persistChatTimer = null;
+function persistChatMessages() {
+  if (persistChatTimer) return;
+  persistChatTimer = setTimeout(() => {
+    persistChatTimer = null;
+    try {
+      fs.writeFileSync(CHAT_STATE_FILE, JSON.stringify(memoryMessages.slice(-150)), 'utf8');
+    } catch (e) {}
+  }, 500);
+}
+
 // --- DAILY PROJECTS & HOURLY ROUTINE TASK ENGINE ---
 const dailyTaskSlotSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
@@ -648,6 +670,26 @@ const sortSlotsByTime = (slots) => {
 
 let memoryDailySlots = sortSlotsByTime([...DEFAULT_DAILY_SLOTS]);
 let memoryDailySubmissions = [];
+
+try {
+  if (fs.existsSync(SUBMISSIONS_STATE_FILE)) {
+    const parsedSubs = JSON.parse(fs.readFileSync(SUBMISSIONS_STATE_FILE, 'utf8'));
+    if (Array.isArray(parsedSubs)) {
+      memoryDailySubmissions = parsedSubs.slice(-40);
+    }
+  }
+} catch (e) {}
+
+let persistSubsTimer = null;
+function persistDailySubmissions() {
+  if (persistSubsTimer) return;
+  persistSubsTimer = setTimeout(() => {
+    persistSubsTimer = null;
+    try {
+      fs.writeFileSync(SUBMISSIONS_STATE_FILE, JSON.stringify(memoryDailySubmissions.slice(-40)), 'utf8');
+    } catch (e) {}
+  }, 500);
+}
 
 async function seedDefaultSlotsIfEmpty() {
   try {
@@ -1094,7 +1136,6 @@ async function switchActiveDora(cleanEmail, isDora = true, adminEmail = 'arthurs
   });
   io.emit('love_balance_heartbeat_sync', {
     ...payload,
-    dailySubmissions: memoryDailySubmissions,
     dailySlots: memoryDailySlots,
     deletedSlotIds: globalLoveBalanceState.deletedSlotIds || [],
     deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || []
@@ -1361,6 +1402,7 @@ app.post('/api/love-balance/evaluate', (req, res) => {
 app.get('/api/daily-tasks/sync', async (req, res) => {
   try {
     evaluateRoutineAndHabitInfractions();
+    const targetDate = (req.query && req.query.date) || getISTDateString();
     const activeDeleted = globalLoveBalanceState.deletedSlotIds || [];
     let slots = [...memoryDailySlots];
     if (mongoose.connection.readyState === 1) {
@@ -1372,22 +1414,106 @@ app.get('/api/daily-tasks/sync', async (req, res) => {
     }
     const cleanSlots = sortSlotsByTime(slots.filter(s => s && !activeDeleted.includes(s.id)));
 
-    let submissions = memoryDailySubmissions;
+    let submissions = (memoryDailySubmissions || []).filter(s => s && (s.date === targetDate || s.status === 'PENDING'));
     if (mongoose.connection.readyState === 1) {
-      const past30Days = new Date(Date.now() - 30 * 86400000);
-      submissions = await DailyTaskSubmission.find({ createdAt: { $gte: past30Days } }).lean();
-      if (submissions && submissions.length > 0) {
-        memoryDailySubmissions = submissions;
+      const dbSubs = await DailyTaskSubmission.find({
+        $or: [{ date: targetDate }, { status: 'PENDING' }]
+      }).sort({ submittedAt: -1 }).limit(100).lean();
+      if (Array.isArray(dbSubs) && dbSubs.length > 0) {
+        const subMap = new Map(memoryDailySubmissions.map(s => [s.id, s]));
+        dbSubs.forEach(s => subMap.set(s.id, s));
+        memoryDailySubmissions = Array.from(subMap.values()).slice(-60);
+        submissions = dbSubs;
       }
     }
     return res.json({
       success: true,
+      date: targetDate,
       slots: cleanSlots,
       submissions,
       deletedSlotIds: activeDeleted
     });
   } catch (e) {
     return res.status(500).json({ error: e.message });
+  }
+});
+
+// Unified reliable task proof submission processor (Socket + REST Dual-Path)
+async function processDailyTaskSubmission(data) {
+  const { date, slotId, note, image, userRole, slotTitle } = data || {};
+  if (userRole === 'parent' || userRole === 'admin') return null;
+  if (!slotId) return null;
+
+  const targetDate = date || getISTDateString();
+  const submissionId = 'sub_' + targetDate + '_' + slotId;
+  const resolvedSlot = (memoryDailySlots || []).find(s => s && s.id === slotId);
+  const effectiveTitle = slotTitle || (resolvedSlot && resolvedSlot.title) || 'Routine Task';
+
+  const submissionData = {
+    id: submissionId,
+    date: targetDate,
+    slotId,
+    slotTitle: effectiveTitle,
+    userRole: userRole || 'user',
+    note: note || '',
+    image: image || '',
+    status: 'PENDING',
+    pointsAwarded: 0,
+    submittedAt: new Date(),
+    reviewedAt: null,
+    adminFeedback: ''
+  };
+
+  const idx = memoryDailySubmissions.findIndex(s => s && s.id === submissionId);
+  if (idx >= 0) {
+    memoryDailySubmissions[idx] = submissionData;
+  } else {
+    memoryDailySubmissions.push(submissionData);
+  }
+  persistDailySubmissions();
+
+  if (mongoose.connection.readyState === 1) {
+    DailyTaskSubmission.findOneAndUpdate(
+      { id: submissionId },
+      submissionData,
+      { upsert: true, new: true }
+    ).catch(err => console.warn("Mongo save warning:", err.message));
+  }
+
+  io.emit('daily_task_submission_updated', {
+    submission: submissionData,
+    isNew: true
+  });
+
+  io.emit('daily_task_admin_alert', {
+    slotId,
+    slotTitle: effectiveTitle,
+    date: targetDate,
+    note: note || '',
+    hasImage: Boolean(image),
+    timestamp: Date.now()
+  });
+
+  sendWebPushNotification({
+    title: '📸 Task Proof Submitted',
+    body: `[Dora] submitted proof for ${effectiveTitle}`,
+    targetRole: 'parent',
+    data: { type: 'task_submission' }
+  });
+
+  return submissionData;
+}
+
+app.post('/api/daily-tasks/submit', async (req, res) => {
+  try {
+    const submission = await processDailyTaskSubmission(req.body);
+    if (!submission) {
+      return res.status(400).json({ success: false, error: 'Valid user task submission required' });
+    }
+    return res.json({ success: true, submission });
+  } catch (err) {
+    console.error('REST daily_task_submit error:', err);
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -1921,7 +2047,6 @@ function evaluateRoutineAndHabitInfractions() {
         currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
         loveLedger: globalLoveBalanceState.loveLedger,
         wishRequests: globalLoveBalanceState.wishRequests,
-        dailySubmissions: memoryDailySubmissions,
         dailySlots: activeSlots,
         deletedSlotIds: globalLoveBalanceState.deletedSlotIds || []
       });
@@ -1933,7 +2058,6 @@ function evaluateRoutineAndHabitInfractions() {
         currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
         loveLedger: globalLoveBalanceState.loveLedger,
         wishRequests: globalLoveBalanceState.wishRequests,
-        dailySubmissions: memoryDailySubmissions,
         dailySlots: activeSlots,
         deletedSlotIds: globalLoveBalanceState.deletedSlotIds || [],
         deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || []
@@ -1969,8 +2093,10 @@ setInterval(() => {
 setInterval(evaluateRoutineAndHabitInfractions, 60000);
 setTimeout(evaluateRoutineAndHabitInfractions, 3000);
 
-// High-frequency 4-second authoritative sync heartbeat broadcast across all devices
+// Bandwidth-safe 30-second authoritative sync heartbeat broadcast (without heavy base64 images)
 setInterval(() => {
+  if (io.engine.clientsCount === 0) return;
+
   const activeDeleted = globalLoveBalanceState.deletedSlotIds || [];
   // Ensure ledger is clean and mathematical totals reflect reality
   globalLoveBalanceState.loveLedger = sanitizeLedger(globalLoveBalanceState.loveLedger);
@@ -1991,14 +2117,13 @@ setInterval(() => {
     currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
     loveLedger: globalLoveBalanceState.loveLedger,
     wishRequests: globalLoveBalanceState.wishRequests,
-    dailySubmissions: memoryDailySubmissions,
     dailySlots: broadcastSlots,
     deletedSlotIds: activeDeleted,
     deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
     lastClearedAt: globalLoveBalanceState.lastClearedAt || 0,
     serverTimestamp: Date.now()
   });
-}, 4000);
+}, 30000);
 
 const globalCoupleGamesState = {
   tictactoe: {
@@ -2092,9 +2217,11 @@ async function processStealthMessage(data) {
 
   // Always push to in-memory messages for instant real-time parity
   memoryMessages.push(newMsgData);
+  if (memoryMessages.length > 300) {
+    memoryMessages.splice(0, memoryMessages.length - 300);
+  }
+  persistChatMessages();
 
-  const targetRoom = room || 'stealth_master_room';
-  io.to(targetRoom).emit('receive_stealth_msg', newMsgData);
   io.emit('receive_stealth_msg', newMsgData);
 
   try {
@@ -2207,7 +2334,6 @@ async function processStealthMessage(data) {
                 currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
                 loveLedger: globalLoveBalanceState.loveLedger,
                 wishRequests: globalLoveBalanceState.wishRequests,
-                dailySubmissions: memoryDailySubmissions,
                 dailySlots: (memoryDailySlots || []).filter(s => s && !(globalLoveBalanceState.deletedSlotIds || []).includes(s.id)),
                 deletedSlotIds: globalLoveBalanceState.deletedSlotIds || [],
                 deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
@@ -2272,7 +2398,6 @@ app.post('/api/stealth-messages/mark-seen', async (req, res) => {
       }
     });
 
-    io.to(targetRoom).emit('messages_marked_seen', { viewerRole });
     io.emit('messages_marked_seen', { viewerRole });
 
     if (mongoose.connection.readyState === 1) {
@@ -2305,9 +2430,10 @@ io.on('connection', (socket) => {
     try {
       let history = [];
       if (mongoose.connection.readyState === 1) {
-        history = await Message.find({ room }).sort({ timestamp: 1 }).lean();
+        history = await Message.find({ room }).sort({ timestamp: -1 }).limit(150).lean();
+        history.reverse();
       } else {
-        history = memoryMessages.filter(m => m.room === room);
+        history = memoryMessages.filter(m => m.room === room).slice(-150);
       }
       socket.emit('load_history', history);
     } catch (error) {
@@ -2352,11 +2478,12 @@ io.on('connection', (socket) => {
     });
 
     try {
-      const todayStr = new Date().toISOString().split('T')[0];
-      let initialSubmissions = memoryDailySubmissions;
+      const todayStr = getISTDateString();
+      let initialSubmissions = (memoryDailySubmissions || []).filter(s => s && (s.date === todayStr || s.status === 'PENDING'));
       if (mongoose.connection.readyState === 1) {
-        const past30Days = new Date(Date.now() - 30 * 86400000);
-        initialSubmissions = await DailyTaskSubmission.find({ createdAt: { $gte: past30Days } }).lean();
+        initialSubmissions = await DailyTaskSubmission.find({
+          $or: [{ date: todayStr }, { status: 'PENDING' }]
+        }).sort({ submittedAt: -1 }).limit(100).lean();
       }
       socket.emit('daily_task_sync_response', {
         date: todayStr,
@@ -2827,7 +2954,6 @@ io.on('connection', (socket) => {
         currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
         loveLedger: globalLoveBalanceState.loveLedger,
         wishRequests: globalLoveBalanceState.wishRequests,
-        dailySubmissions: memoryDailySubmissions,
         dailySlots: (memoryDailySlots || []).filter(s => s && !activeDeleted.includes(s.id)),
         deletedSlotIds: activeDeleted,
         deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
@@ -2871,28 +2997,8 @@ io.on('connection', (socket) => {
       });
       return;
     } else if (data.action === 'DAILY_TASK_SUBMIT' && data.submission) {
-      const sub = data.submission;
-      if (mongoose.connection.readyState === 1) {
-        DailyTaskSubmission.findOneAndUpdate(
-          { id: sub.id },
-          sub,
-          { upsert: true, new: true }
-        ).catch(err => console.error('Error saving DAILY_TASK_SUBMIT in Mongo:', err));
-      }
-      const idx = memoryDailySubmissions.findIndex(s => s.id === sub.id);
-      if (idx >= 0) memoryDailySubmissions[idx] = sub;
-      else memoryDailySubmissions.push(sub);
-      
-      // Also broadcast daily_task_submission_updated and admin alert
-      io.emit('daily_task_submission_updated', { submission: sub, isNew: true });
-      io.emit('daily_task_admin_alert', {
-        slotId: sub.slotId,
-        slotTitle: sub.slotTitle || 'Routine Task',
-        date: sub.date,
-        note: sub.note || '',
-        hasImage: Boolean(sub.image),
-        timestamp: Date.now()
-      });
+      processDailyTaskSubmission(data.submission).catch(err => console.error('Error in DAILY_TASK_SUBMIT:', err));
+      return;
     } else if (data.action === 'DAILY_TASK_APPROVED' && (data.submissionId || data.slotId)) {
       const pts = parseFloat(data.points) || 0;
       let dbSub = null;
@@ -3050,7 +3156,7 @@ io.on('connection', (socket) => {
       const targetDate = date || getISTDateString();
       const activeDeleted = globalLoveBalanceState.deletedSlotIds || [];
       let slots = (memoryDailySlots || []).filter(s => s && !activeDeleted.includes(s.id));
-      let submissions = [...memoryDailySubmissions];
+      let submissions = (memoryDailySubmissions || []).filter(s => s && (s.date === targetDate || s.status === 'PENDING'));
 
       if (mongoose.connection.readyState === 1) {
         try {
@@ -3091,68 +3197,17 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('daily_task_submit', async (data) => {
+  socket.on('daily_task_submit', async (data, ack) => {
     try {
-      const { date, slotId, note, image, userRole, slotTitle } = data || {};
-      if (userRole === 'parent') return; // Tasks are strictly for Dora to submit; Darsh only reviews & approves
-      if (!slotId) return;
-      const targetDate = date || getISTDateString();
-      const submissionId = 'sub_' + targetDate + '_' + slotId;
-
-      const submissionData = {
-        id: submissionId,
-        date: targetDate,
-        slotId,
-        userRole: userRole || 'user',
-        note: note || '',
-        image: image || '',
-        status: 'PENDING',
-        pointsAwarded: 0,
-        submittedAt: new Date(),
-        reviewedAt: null,
-        adminFeedback: ''
-      };
-
-      const idx = memoryDailySubmissions.findIndex(s => s.id === submissionId);
-      if (idx >= 0) {
-        memoryDailySubmissions[idx] = submissionData;
-      } else {
-        memoryDailySubmissions.push(submissionData);
+      const submissionData = await processDailyTaskSubmission(data);
+      if (typeof ack === 'function') {
+        ack({ success: Boolean(submissionData), submission: submissionData });
       }
-
-      if (mongoose.connection.readyState === 1) {
-        DailyTaskSubmission.findOneAndUpdate(
-          { id: submissionId },
-          submissionData,
-          { upsert: true, new: true }
-        ).catch(err => console.warn("Mongo save warning:", err.message));
-      }
-
-      // Broadcast updated submission so both Dora and Darsh see it immediately
-      io.emit('daily_task_submission_updated', {
-        submission: submissionData,
-        isNew: true
-      });
-
-      // Send real-time notification alert to Admin (Darsh)
-      io.emit('daily_task_admin_alert', {
-        slotId,
-        slotTitle: slotTitle || 'Routine Task',
-        date: targetDate,
-        note: note || '',
-        hasImage: Boolean(image),
-        timestamp: Date.now()
-      });
-
-      // Send Web Push notification to Darsh mobile screen
-      sendWebPushNotification({
-        title: '📸 Task Proof Submitted',
-        body: `[Dora] submitted proof for ${slotTitle || 'Routine Task'}`,
-        targetRole: 'parent',
-        data: { type: 'task_submission' }
-      });
     } catch (err) {
       console.error('Error in daily_task_submit:', err);
+      if (typeof ack === 'function') {
+        ack({ success: false, error: err.message });
+      }
     }
   });
 
@@ -3203,6 +3258,7 @@ io.on('connection', (socket) => {
         };
         memoryDailySubmissions.push(updatedSubmission);
       }
+      persistDailySubmissions();
 
       // Award Love Balance points to Dora (deduplicated strictly by approval ID)
       if (pts > 0) {
@@ -3262,20 +3318,11 @@ io.on('connection', (socket) => {
           currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
           loveLedger: globalLoveBalanceState.loveLedger,
           wishRequests: globalLoveBalanceState.wishRequests,
-          dailySubmissions: memoryDailySubmissions,
           dailySlots: (memoryDailySlots || []).filter(s => s && !(globalLoveBalanceState.deletedSlotIds || []).includes(s.id)),
           deletedSlotIds: globalLoveBalanceState.deletedSlotIds || [],
           deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
           lastClearedAt: globalLoveBalanceState.lastClearedAt || 0,
           serverTimestamp: Date.now()
-        });
-
-        // Send Web Push notification to Dora mobile screen
-        sendWebPushNotification({
-          title: `🎉 Task Approved by Darsh! (+₹${Number(pts).toFixed(2)})`,
-          body: `Approved: ${taskName}`,
-          targetRole: 'user',
-          data: { type: 'task_approved' }
         });
       }
 
@@ -3368,15 +3415,15 @@ io.on('connection', (socket) => {
           },
           { new: true }
         ).lean();
-      } else {
-        const sub = memoryDailySubmissions.find(s => s.id === submissionId);
-        if (sub) {
-          sub.status = 'REJECTED';
-          sub.reviewedAt = new Date();
-          sub.adminFeedback = feedback || 'Please retake with clear proof';
-          updatedSubmission = sub;
-        }
       }
+      const sub = memoryDailySubmissions.find(s => s.id === submissionId);
+      if (sub) {
+        sub.status = 'REJECTED';
+        sub.reviewedAt = new Date();
+        sub.adminFeedback = feedback || 'Please retake with clear proof';
+        if (!updatedSubmission) updatedSubmission = sub;
+      }
+      persistDailySubmissions();
 
       // If all-slots star bonus was previously awarded for this date, revoke it since a slot was rejected
       const rejectTargetDate = (updatedSubmission && updatedSubmission.date) || getISTDateString();
@@ -3429,6 +3476,7 @@ io.on('connection', (socket) => {
       if (removeIdx !== -1) {
         memoryDailySubmissions.splice(removeIdx, 1);
       }
+      persistDailySubmissions();
 
       // Remove approval transaction from loveLedger
       const apprId = approvalId || ('lb_appr_' + (submissionId || `${date}_${slotId}`));
@@ -3696,11 +3744,17 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('send_stealth_msg', async (data) => {
+  socket.on('send_stealth_msg', async (data, ack) => {
     try {
-      await processStealthMessage(data);
+      const msg = await processStealthMessage(data);
+      if (typeof ack === 'function') {
+        ack({ success: Boolean(msg), message: msg });
+      }
     } catch (err) {
       console.error("Error in send_stealth_msg socket:", err);
+      if (typeof ack === 'function') {
+        ack({ success: false, error: err.message });
+      }
     }
   });
 
@@ -3720,7 +3774,6 @@ io.on('connection', (socket) => {
       }
     });
 
-    io.to(targetRoom).emit('messages_marked_seen', { viewerRole });
     io.emit('messages_marked_seen', { viewerRole });
 
     if (mongoose.connection.readyState === 1) {
