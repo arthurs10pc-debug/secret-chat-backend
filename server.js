@@ -2651,7 +2651,7 @@ io.on('connection', (socket) => {
         type, gameId, betAmount, winner, isDraw, board, tokens, players,
         hands, drawPile, discardPile, currentCard, activeColor, stack,
         choosingColor, unoCalled, pendingDrawnCard, lastEvent,
-        turn, dice, statusMsg, scores
+        turn, dice, statusMsg, scores, winnerRole, playerName
       } = gameData;
       const targetGame = (gameId === 'uno' || (gameData && gameData.game === 'uno'))
         ? 'uno'
@@ -2660,6 +2660,44 @@ io.on('connection', (socket) => {
         : (gameId === 'ludo' || (!board && tokens))
         ? 'ludo'
         : 'tictactoe';
+
+      // Dedicated +1 Love Balance reward when defeating a game Bot (no deduction on loss, never mutates Online 2P board)
+      if (type === 'BOT_WIN_REWARD') {
+        const winnerTarget = (winnerRole === 'parent' || winnerRole === 'admin') ? 'admin' : 'user';
+        const winnerLabel = playerName || (winnerTarget === 'admin' ? 'Darsh' : 'Dora');
+        const gameLabel = targetGame === 'uno'
+          ? 'UNO Royale'
+          : (targetGame === 'snakes'
+            ? 'Snakes & Ladders'
+            : (targetGame === 'ludo' ? 'Ludo Royale' : 'Couple Tic-Tac-Toe'));
+
+        const botWinEntry = {
+          id: `bot_win_${targetGame}_${Date.now()}_${winnerTarget}`,
+          sl: 1,
+          target: winnerTarget,
+          description: `[${winnerLabel}] 🤖 Beat Bot in ${gameLabel}`,
+          earnedAt: getNowIstEarnedAt(),
+          expireDate: '',
+          points: 1,
+          type: 'credit',
+          remarks: `Won vs ${gameLabel} Bot (+1 Love Balance, 0 loss risk)`,
+          status: 'Confirmed'
+        };
+
+        globalLoveBalanceState.loveLedger = sanitizeLedger([botWinEntry, ...(globalLoveBalanceState.loveLedger || [])]);
+        syncBalancesFromLedger();
+        persistLoveState();
+        syncActiveDoraUserBalance();
+
+        io.emit('love_balance_broadcast', {
+          action: 'TRANSACTION',
+          loveLedger: globalLoveBalanceState.loveLedger,
+          currentLoveBalance: globalLoveBalanceState.loveBalance,
+          currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
+          serverTimestamp: Date.now()
+        });
+        return;
+      }
 
       if (!globalCoupleGamesState[targetGame]) {
         globalCoupleGamesState[targetGame] = {};
