@@ -1176,10 +1176,9 @@ function syncActiveDoraUserBalance() {
 
 app.post('/api/user/sync-state', async (req, res) => {
   try {
-    const { email, loveBalance, loveLedger } = req.body || {};
+    const { email } = req.body || {};
     if (!email) return res.status(400).json({ error: 'Email is required' });
     const cleanEmail = email.toLowerCase().trim();
-    const numBalance = typeof loveBalance === 'number' ? loveBalance : parseFloat(loveBalance);
 
     let user = memoryUsers.get(cleanEmail);
     if (!user && mongoose.connection.readyState === 1) {
@@ -1187,8 +1186,9 @@ app.post('/api/user/sync-state', async (req, res) => {
         user = await UserModel.findOne({ email: cleanEmail }).lean();
       } catch (err) {}
     }
-    const isDora = cleanEmail === 'arthurs10pc@gmail.com' ? false : (
-      Boolean(user?.isDora) || 
+    const isAdmin = cleanEmail === 'arthurs10pc@gmail.com';
+    const isDora = isAdmin ? false : Boolean(
+      user?.isDora ||
       (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === cleanEmail)
     );
 
@@ -1200,18 +1200,20 @@ app.post('/api/user/sync-state', async (req, res) => {
         name: capName,
         firstName: capName,
         fullName: cleanEmail,
-        role: cleanEmail === 'arthurs10pc@gmail.com' ? 'parent' : 'user',
-        isAdmin: cleanEmail === 'arthurs10pc@gmail.com',
+        role: isAdmin ? 'parent' : 'user',
+        isAdmin,
         isDora,
-        loveBalance: isNaN(numBalance) ? 0 : numBalance,
-        loveLedger: Array.isArray(loveLedger) ? sanitizeLedger(loveLedger) : [],
+        loveBalance: isDora ? globalLoveBalanceState.loveBalance : 0,
+        loveLedger: [],
         lastLogin: new Date()
       };
     } else {
       user.isDora = isDora;
-      if (!isNaN(numBalance)) user.loveBalance = numBalance;
-      if (Array.isArray(loveLedger) && loveLedger.length > 0) {
-        user.loveLedger = sanitizeLedger([...loveLedger, ...(user.loveLedger || [])]);
+      // Never allow client cache to overwrite authoritative server balance/ledger downwards or with stale rows
+      if (isDora) {
+        user.loveBalance = globalLoveBalanceState.loveBalance;
+      } else if (isAdmin) {
+        user.loveBalance = globalLoveBalanceState.adminLoveBalance;
       }
       user.lastLogin = new Date();
     }
@@ -1225,7 +1227,6 @@ app.post('/api/user/sync-state', async (req, res) => {
             $set: {
               isDora: user.isDora,
               loveBalance: user.loveBalance,
-              loveLedger: user.loveLedger,
               lastLogin: new Date()
             }
           },
@@ -1234,31 +1235,10 @@ app.post('/api/user/sync-state', async (req, res) => {
       } catch (e) {}
     }
 
-    const isActiveDora = user.isDora || (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail === cleanEmail);
-    if (isActiveDora && !isNaN(numBalance)) {
-      globalLoveBalanceState.activeDoraEmail = cleanEmail;
-      globalLoveBalanceState.loveBalance = user.loveBalance;
-      if (Array.isArray(user.loveLedger) && user.loveLedger.length > 0) {
-        const adminTxs = (globalLoveBalanceState.loveLedger || []).filter(e => e && (e.target === 'admin' || (e.description && e.description.includes('[Darsh]'))));
-        globalLoveBalanceState.loveLedger = sanitizeLedger([...user.loveLedger, ...adminTxs]);
-      }
-      persistLoveState();
-
-      io.emit('love_balance_broadcast', {
-        action: 'SYNC_STATE_RESPONSE',
-        loveBalance: globalLoveBalanceState.loveBalance,
-        adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
-        currentLoveBalance: globalLoveBalanceState.loveBalance,
-        currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
-        loveLedger: globalLoveBalanceState.loveLedger,
-        wishRequests: globalLoveBalanceState.wishRequests || []
-      });
-    }
-
-    broadcastUsersDirectory();
     return res.json({
       success: true,
-      loveBalance: user.loveBalance,
+      loveBalance: isAdmin ? globalLoveBalanceState.adminLoveBalance : globalLoveBalanceState.loveBalance,
+      adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
       isDora: Boolean(user.isDora),
       activeDoraEmail: globalLoveBalanceState.activeDoraEmail
     });
@@ -1711,7 +1691,10 @@ async function getUsersDirectoryData() {
       }
     }
     const isAdmin = u.email.toLowerCase() === 'arthurs10pc@gmail.com';
-    const isDora = isAdmin ? false : (Boolean(u.isDora) || (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === u.email.toLowerCase()));
+    const isDora = isAdmin ? false : Boolean(
+      u.isDora ||
+      (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === u.email.toLowerCase())
+    );
     return {
       email: u.email,
       name: u.name || (isAdmin ? 'Darsh' : (u.firstName || 'User')),
@@ -1721,9 +1704,11 @@ async function getUsersDirectoryData() {
       role: isAdmin ? 'parent' : 'user',
       isAdmin,
       isDora,
-      loveBalance: isDora 
-        ? (typeof globalLoveBalanceState.loveBalance === 'number' ? globalLoveBalanceState.loveBalance : 0)
-        : (typeof u.loveBalance === 'number' ? u.loveBalance : 0),
+      loveBalance: isAdmin
+        ? (typeof globalLoveBalanceState.adminLoveBalance === 'number' ? globalLoveBalanceState.adminLoveBalance : 0)
+        : (isDora
+          ? (typeof globalLoveBalanceState.loveBalance === 'number' ? globalLoveBalanceState.loveBalance : 0)
+          : (typeof u.loveBalance === 'number' ? u.loveBalance : 0)),
       picture: u.picture || '',
       isOnline,
       connectedSessions: connectedCount,
@@ -2643,6 +2628,99 @@ io.on('connection', (socket) => {
     io.emit('launch_game_session', gameObj);
   });
 
+  // Track awarded Bot Win IDs so double-emits can never credit twice for the same match
+  const processedBotWinIds = new Set();
+
+  const awardBotWinRewardInternal = async (gameData = {}) => {
+    try {
+      const { gameId, game, winnerRole, winnerEmail, playerName, rewardId } = gameData;
+      if (rewardId && processedBotWinIds.has(rewardId)) return;
+      if (rewardId) {
+        processedBotWinIds.add(rewardId);
+        if (processedBotWinIds.size > 500) {
+          const oldest = processedBotWinIds.values().next().value;
+          processedBotWinIds.delete(oldest);
+        }
+      }
+
+      const targetGame = (gameId === 'uno' || game === 'uno')
+        ? 'uno'
+        : (gameId === 'snakes' || game === 'snakes')
+        ? 'snakes'
+        : (gameId === 'ludo' || game === 'ludo')
+        ? 'ludo'
+        : 'tictactoe';
+
+      const cleanWinEmail = (winnerEmail || '').toLowerCase().trim();
+      const isDarshWinner = winnerRole === 'parent' || winnerRole === 'admin' || cleanWinEmail === 'arthurs10pc@gmail.com';
+      const winnerTarget = isDarshWinner ? 'admin' : 'user';
+      const winnerLabel = isDarshWinner ? 'Darsh' : (playerName || 'Dora');
+      const gameLabel = targetGame === 'uno'
+        ? 'UNO Royale'
+        : (targetGame === 'snakes'
+          ? 'Snakes & Ladders'
+          : (targetGame === 'ludo' ? 'Ludo Royale' : 'Couple Tic-Tac-Toe'));
+
+      const nowTs = Date.now();
+      const earnedAtStr = getNowIstEarnedAt();
+      const timeOnlyStr = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }).toLowerCase();
+      const expDate = new Date();
+      expDate.setMonth(expDate.getMonth() + 1);
+
+      // Dedupe by custom rewardId if present so Passbook never receives duplicate entries
+      const entryId = rewardId ? `bot_win_${targetGame}_${rewardId}_${winnerTarget}` : `bot_win_${targetGame}_${nowTs}_${winnerTarget}`;
+      if ((globalLoveBalanceState.loveLedger || []).some(e => e && e.id === entryId)) return;
+
+      const botWinEntry = {
+        id: entryId,
+        sl: 1,
+        target: winnerTarget,
+        description: `[${winnerLabel}] 🤖 Won ${gameLabel} vs Bot`,
+        earnedAt: earnedAtStr,
+        expireDate: expDate.toLocaleDateString('en-GB'),
+        points: 1,
+        type: 'credit',
+        remarks: `Won ${gameLabel} vs Bot at ${timeOnlyStr} (+1 Love Balance, 0 loss)`,
+        status: 'Confirmed'
+      };
+
+      globalLoveBalanceState.loveLedger = sanitizeLedger([botWinEntry, ...(globalLoveBalanceState.loveLedger || [])]);
+      syncBalancesFromLedger();
+      if (!isDarshWinner && cleanWinEmail && cleanWinEmail !== 'dora@gmail.com') {
+        globalLoveBalanceState.activeDoraEmail = cleanWinEmail;
+      }
+      persistLoveState();
+      syncActiveDoraUserBalance();
+
+      const broadcastPayload = {
+        action: 'TRANSACTION',
+        target: winnerTarget,
+        newEntry: botWinEntry,
+        loveBalance: globalLoveBalanceState.loveBalance,
+        adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
+        currentLoveBalance: globalLoveBalanceState.loveBalance,
+        currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
+        loveLedger: globalLoveBalanceState.loveLedger,
+        wishRequests: globalLoveBalanceState.wishRequests || [],
+        deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
+        serverTimestamp: nowTs
+      };
+
+      io.emit('love_balance_broadcast', broadcastPayload);
+      io.emit('love_balance_heartbeat_sync', {
+        ...broadcastPayload,
+        activeDoraEmail: globalLoveBalanceState.activeDoraEmail || '',
+        dailySlots: memoryDailySlots,
+        deletedSlotIds: globalLoveBalanceState.deletedSlotIds || []
+      });
+      broadcastUsersDirectory();
+    } catch (err) {
+      console.error('Error in awardBotWinRewardInternal:', err);
+    }
+  };
+
+  socket.on('couple_game_bot_win', awardBotWinRewardInternal);
+
   // --- REAL-TIME COUPLE MINI-GAMES AUTHORITATIVE ENGINE (TIC-TAC-TOE, LUDO, SNAKES, UNO) ---
   const handleGameActionInternal = async (gameData) => {
     try {
@@ -2651,7 +2729,7 @@ io.on('connection', (socket) => {
         type, gameId, betAmount, winner, isDraw, board, tokens, players,
         hands, drawPile, discardPile, currentCard, activeColor, stack,
         choosingColor, unoCalled, pendingDrawnCard, lastEvent,
-        turn, dice, statusMsg, scores, winnerRole, playerName
+        turn, dice, statusMsg, scores
       } = gameData;
       const targetGame = (gameId === 'uno' || (gameData && gameData.game === 'uno'))
         ? 'uno'
@@ -2663,39 +2741,7 @@ io.on('connection', (socket) => {
 
       // Dedicated +1 Love Balance reward when defeating a game Bot (no deduction on loss, never mutates Online 2P board)
       if (type === 'BOT_WIN_REWARD') {
-        const winnerTarget = (winnerRole === 'parent' || winnerRole === 'admin') ? 'admin' : 'user';
-        const winnerLabel = playerName || (winnerTarget === 'admin' ? 'Darsh' : 'Dora');
-        const gameLabel = targetGame === 'uno'
-          ? 'UNO Royale'
-          : (targetGame === 'snakes'
-            ? 'Snakes & Ladders'
-            : (targetGame === 'ludo' ? 'Ludo Royale' : 'Couple Tic-Tac-Toe'));
-
-        const botWinEntry = {
-          id: `bot_win_${targetGame}_${Date.now()}_${winnerTarget}`,
-          sl: 1,
-          target: winnerTarget,
-          description: `[${winnerLabel}] 🤖 Beat Bot in ${gameLabel}`,
-          earnedAt: getNowIstEarnedAt(),
-          expireDate: '',
-          points: 1,
-          type: 'credit',
-          remarks: `Won vs ${gameLabel} Bot (+1 Love Balance, 0 loss risk)`,
-          status: 'Confirmed'
-        };
-
-        globalLoveBalanceState.loveLedger = sanitizeLedger([botWinEntry, ...(globalLoveBalanceState.loveLedger || [])]);
-        syncBalancesFromLedger();
-        persistLoveState();
-        syncActiveDoraUserBalance();
-
-        io.emit('love_balance_broadcast', {
-          action: 'TRANSACTION',
-          loveLedger: globalLoveBalanceState.loveLedger,
-          currentLoveBalance: globalLoveBalanceState.loveBalance,
-          currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
-          serverTimestamp: Date.now()
-        });
+        await awardBotWinRewardInternal(gameData);
         return;
       }
 
@@ -2874,15 +2920,15 @@ io.on('connection', (socket) => {
   socket.on('user_sync_state', async (data) => {
     if (!data || !data.email) return;
     const cleanEmail = (data.email || '').toLowerCase().trim();
-    const numBalance = typeof data.loveBalance === 'number' ? data.loveBalance : parseFloat(data.loveBalance);
+    const isAdmin = cleanEmail === 'arthurs10pc@gmail.com';
     let user = memoryUsers.get(cleanEmail);
     if (!user && mongoose.connection.readyState === 1) {
       try {
         user = await UserModel.findOne({ email: cleanEmail }).lean();
       } catch (err) {}
     }
-    const isDora = cleanEmail === 'arthurs10pc@gmail.com' ? false : (
-      Boolean(user?.isDora) || 
+    const isDora = isAdmin ? false : Boolean(
+      user?.isDora ||
       (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === cleanEmail)
     );
 
@@ -2894,19 +2940,17 @@ io.on('connection', (socket) => {
         name: capName,
         firstName: capName,
         fullName: cleanEmail,
-        role: cleanEmail === 'arthurs10pc@gmail.com' ? 'parent' : 'user',
-        isAdmin: cleanEmail === 'arthurs10pc@gmail.com',
+        role: isAdmin ? 'parent' : 'user',
+        isAdmin,
         isDora,
-        loveBalance: isNaN(numBalance) ? 0 : numBalance,
-        loveLedger: Array.isArray(data.loveLedger) ? sanitizeLedger(data.loveLedger) : [],
+        loveBalance: isDora ? globalLoveBalanceState.loveBalance : 0,
+        loveLedger: [],
         lastLogin: new Date()
       };
     } else {
       user.isDora = isDora;
-      if (!isNaN(numBalance)) user.loveBalance = numBalance;
-      if (Array.isArray(data.loveLedger) && data.loveLedger.length > 0) {
-        user.loveLedger = sanitizeLedger([...data.loveLedger, ...(user.loveLedger || [])]);
-      }
+      if (isDora) user.loveBalance = globalLoveBalanceState.loveBalance;
+      else if (isAdmin) user.loveBalance = globalLoveBalanceState.adminLoveBalance;
       user.lastLogin = new Date();
     }
     memoryUsers.set(cleanEmail, user);
@@ -2915,31 +2959,10 @@ io.on('connection', (socket) => {
       try {
         await UserModel.findOneAndUpdate(
           { email: cleanEmail },
-          { $set: { isDora: user.isDora, loveBalance: user.loveBalance, loveLedger: user.loveLedger, lastLogin: new Date() } },
+          { $set: { isDora: user.isDora, loveBalance: user.loveBalance, lastLogin: new Date() } },
           { upsert: true, new: true }
         );
       } catch (e) {}
-    }
-
-    const isActiveDora = user.isDora || (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail === cleanEmail);
-    if (isActiveDora && !isNaN(numBalance)) {
-      globalLoveBalanceState.activeDoraEmail = cleanEmail;
-      globalLoveBalanceState.loveBalance = user.loveBalance;
-      if (Array.isArray(user.loveLedger) && user.loveLedger.length > 0) {
-        const adminTxs = (globalLoveBalanceState.loveLedger || []).filter(e => e && (e.target === 'admin' || (e.description && e.description.includes('[Darsh]'))));
-        globalLoveBalanceState.loveLedger = sanitizeLedger([...user.loveLedger, ...adminTxs]);
-      }
-      persistLoveState();
-
-      io.emit('love_balance_broadcast', {
-        action: 'SYNC_STATE_RESPONSE',
-        loveBalance: globalLoveBalanceState.loveBalance,
-        adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
-        currentLoveBalance: globalLoveBalanceState.loveBalance,
-        currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
-        loveLedger: globalLoveBalanceState.loveLedger,
-        wishRequests: globalLoveBalanceState.wishRequests || []
-      });
     }
     broadcastUsersDirectory();
   });
