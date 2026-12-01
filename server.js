@@ -2211,6 +2211,24 @@ const globalCoupleGamesState = {
     winner: null,
     lastActionAt: Date.now()
   },
+  uno: {
+    hands: { H: [], A: [] },
+    drawPile: [],
+    discardPile: [],
+    currentCard: null,
+    activeColor: 'RED',
+    stack: 0,
+    choosingColor: null,
+    unoCalled: { H: false, A: false },
+    pendingDrawnCard: null,
+    turn: 'H',
+    statusMsg: 'UNO ready! Darsh plays first.',
+    scores: { H: 0, A: 0 },
+    betAmount: 2.0,
+    winner: null,
+    lastEvent: null,
+    lastActionAt: Date.now()
+  },
   activeChallenge: null
 };
 
@@ -2625,12 +2643,19 @@ io.on('connection', (socket) => {
     io.emit('launch_game_session', gameObj);
   });
 
-  // --- REAL-TIME COUPLE MINI-GAMES AUTHORITATIVE ENGINE (TIC-TAC-TOE & LUDO) ---
+  // --- REAL-TIME COUPLE MINI-GAMES AUTHORITATIVE ENGINE (TIC-TAC-TOE, LUDO, SNAKES, UNO) ---
   const handleGameActionInternal = async (gameData) => {
     try {
       if (!gameData) return;
-      const { type, gameId, betAmount, winner, isDraw, board, tokens, players, turn, dice, statusMsg, scores } = gameData;
-      const targetGame = (gameId === 'snakes' || (gameData && gameData.game === 'snakes'))
+      const {
+        type, gameId, betAmount, winner, isDraw, board, tokens, players,
+        hands, drawPile, discardPile, currentCard, activeColor, stack,
+        choosingColor, unoCalled, pendingDrawnCard, lastEvent,
+        turn, dice, statusMsg, scores
+      } = gameData;
+      const targetGame = (gameId === 'uno' || (gameData && gameData.game === 'uno'))
+        ? 'uno'
+        : (gameId === 'snakes' || (gameData && gameData.game === 'snakes'))
         ? 'snakes'
         : (gameId === 'ludo' || (!board && tokens))
         ? 'ludo'
@@ -2642,6 +2667,16 @@ io.on('connection', (socket) => {
       if (board) globalCoupleGamesState[targetGame].board = board;
       if (tokens) globalCoupleGamesState[targetGame].tokens = tokens;
       if (players) globalCoupleGamesState[targetGame].players = players;
+      if (hands !== undefined) globalCoupleGamesState[targetGame].hands = hands;
+      if (drawPile !== undefined) globalCoupleGamesState[targetGame].drawPile = drawPile;
+      if (discardPile !== undefined) globalCoupleGamesState[targetGame].discardPile = discardPile;
+      if (currentCard !== undefined) globalCoupleGamesState[targetGame].currentCard = currentCard;
+      if (activeColor !== undefined) globalCoupleGamesState[targetGame].activeColor = activeColor;
+      if (stack !== undefined) globalCoupleGamesState[targetGame].stack = stack;
+      if (choosingColor !== undefined) globalCoupleGamesState[targetGame].choosingColor = choosingColor;
+      if (unoCalled !== undefined) globalCoupleGamesState[targetGame].unoCalled = unoCalled;
+      if (pendingDrawnCard !== undefined) globalCoupleGamesState[targetGame].pendingDrawnCard = pendingDrawnCard;
+      if (lastEvent !== undefined) globalCoupleGamesState[targetGame].lastEvent = lastEvent;
       if (turn) globalCoupleGamesState[targetGame].turn = turn;
       if (dice !== undefined) globalCoupleGamesState[targetGame].dice = dice;
       if (statusMsg) globalCoupleGamesState[targetGame].statusMsg = statusMsg;
@@ -2663,6 +2698,20 @@ io.on('connection', (socket) => {
           globalCoupleGamesState.snakes.dice = 1;
           globalCoupleGamesState.snakes.winner = null;
           globalCoupleGamesState.snakes.statusMsg = 'Match reset! Darsh rolls first.';
+        } else if (targetGame === 'uno') {
+          if (hands) globalCoupleGamesState.uno.hands = hands;
+          if (drawPile) globalCoupleGamesState.uno.drawPile = drawPile;
+          if (discardPile) globalCoupleGamesState.uno.discardPile = discardPile;
+          if (currentCard !== undefined) globalCoupleGamesState.uno.currentCard = currentCard;
+          if (activeColor) globalCoupleGamesState.uno.activeColor = activeColor;
+          globalCoupleGamesState.uno.stack = stack !== undefined ? stack : 0;
+          globalCoupleGamesState.uno.choosingColor = choosingColor !== undefined ? choosingColor : null;
+          globalCoupleGamesState.uno.unoCalled = unoCalled || { H: false, A: false };
+          globalCoupleGamesState.uno.pendingDrawnCard = null;
+          globalCoupleGamesState.uno.turn = turn || 'H';
+          globalCoupleGamesState.uno.winner = null;
+          globalCoupleGamesState.uno.lastEvent = lastEvent || { type: 'RESET', ts: Date.now() };
+          globalCoupleGamesState.uno.statusMsg = statusMsg || 'New UNO match started! Darsh goes first.';
         } else {
           globalCoupleGamesState.ludo.tokens = { H: [-1, -1, -1, -1], A: [-1, -1, -1, -1] };
           globalCoupleGamesState.ludo.turn = 'H';
@@ -2679,7 +2728,7 @@ io.on('connection', (socket) => {
         const loserTarget = winner === 'H' ? 'user' : 'admin';
         const winnerLabel = winner === 'H' ? 'Darsh' : 'Dora';
         const loserLabel = winner === 'H' ? 'Dora' : 'Darsh';
-        const gameLabel = targetGame === 'snakes' ? 'Snakes & Ladders' : (targetGame === 'ludo' ? 'Ludo Royale' : 'Couple Tic-Tac-Toe');
+        const gameLabel = targetGame === 'uno' ? 'UNO Royale' : (targetGame === 'snakes' ? 'Snakes & Ladders' : (targetGame === 'ludo' ? 'Ludo Royale' : 'Couple Tic-Tac-Toe'));
 
         if (bet > 0) {
           const winEntry = {
@@ -2743,7 +2792,7 @@ io.on('connection', (socket) => {
   socket.on('couple_game_action', handleGameActionInternal);
 
   socket.on('couple_game_get_state', ({ gameId }) => {
-    const targetGame = gameId === 'snakes' ? 'snakes' : (gameId === 'ludo' ? 'ludo' : 'tictactoe');
+    const targetGame = gameId === 'uno' ? 'uno' : (gameId === 'snakes' ? 'snakes' : (gameId === 'ludo' ? 'ludo' : 'tictactoe'));
     socket.emit('couple_game_state_sync', {
       gameId: targetGame,
       state: globalCoupleGamesState[targetGame] || {},
@@ -2758,7 +2807,7 @@ io.on('connection', (socket) => {
     try {
       const isSenderAdmin = inviteData.challengerRole === 'parent' || inviteData.challengerRole === 'admin';
       const targetRole = isSenderAdmin ? 'user' : 'parent';
-      const gameLabel = inviteData.game === 'snakes' ? 'Snakes & Ladders 🐍🪜' : (inviteData.game === 'ludo' ? 'Ludo Royale (2P)' : 'Tic-Tac-Toe');
+      const gameLabel = inviteData.game === 'uno' ? 'UNO Royale 🃏🔥' : (inviteData.game === 'snakes' ? 'Snakes & Ladders 🐍🪜' : (inviteData.game === 'ludo' ? 'Ludo Royale (2P)' : 'Tic-Tac-Toe'));
       const betLabel = inviteData.betAmount ? ` • ₹${inviteData.betAmount} Bet` : '';
       sendWebPushNotification({
         title: `🎲 ${inviteData.challenger} Challenged You!`,
