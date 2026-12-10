@@ -799,20 +799,52 @@ app.get('/api/yt-search', async (req, res) => {
   res.json({ videoId: null, title: query });
 });
 
+// Merge persisted MongoDB messages with recent in-memory messages so Mobile & Laptop never miss in-flight writes
+async function getMergedChatHistory(room = 'stealth_master_room', limit = 150) {
+  const memList = (memoryMessages || []).filter(m => m && m.room === room);
+  if (mongoose.connection.readyState !== 1) {
+    return memList.slice(-limit);
+  }
+  try {
+    const dbLatest = await Message.find({ room }).sort({ timestamp: -1 }).limit(limit).lean();
+    dbLatest.reverse();
+    const seenIds = new Set();
+    const seenClientIds = new Set();
+    const merged = [];
+    for (const m of dbLatest) {
+      if (!m) continue;
+      if (m._id) seenIds.add(String(m._id));
+      if (m.clientMsgId) seenClientIds.add(String(m.clientMsgId));
+      merged.push(m);
+    }
+    for (const m of memList) {
+      if (!m) continue;
+      const idStr = m._id ? String(m._id) : '';
+      const cIdStr = m.clientMsgId ? String(m.clientMsgId) : '';
+      if ((idStr && seenIds.has(idStr)) || (cIdStr && seenClientIds.has(cIdStr))) continue;
+      if (idStr) seenIds.add(idStr);
+      if (cIdStr) seenClientIds.add(cIdStr);
+      merged.push(m);
+    }
+    merged.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
+    return limit > 0 ? merged.slice(-limit) : merged;
+  } catch (err) {
+    console.warn('getMergedChatHistory fallback to memory:', err.message);
+    return memList.slice(-limit);
+  }
+}
+
 // Full authoritative chat history API for instant full export and complete sync
 app.get('/api/chat-history', async (req, res) => {
   const room = req.query.room || 'stealth_master_room';
+  const reqLimit = parseInt(req.query.limit, 10);
+  const limit = (!isNaN(reqLimit) && reqLimit > 0) ? Math.min(reqLimit, 500) : 300;
   try {
-    let history = [];
-    if (mongoose.connection.readyState === 1) {
-      history = await Message.find({ room }).sort({ timestamp: 1 }).lean();
-    } else {
-      history = memoryMessages.filter(m => m.room === room);
-    }
+    const history = await getMergedChatHistory(room, limit);
     res.json(history);
   } catch (err) {
     console.error("Error fetching chat-history:", err);
-    res.json(memoryMessages.filter(m => m.room === room));
+    res.json(memoryMessages.filter(m => m.room === room).slice(-limit));
   }
 });
 
@@ -2486,13 +2518,7 @@ io.on('connection', (socket) => {
     broadcastPresence(room);
 
     try {
-      let history = [];
-      if (mongoose.connection.readyState === 1) {
-        history = await Message.find({ room }).sort({ timestamp: -1 }).limit(150).lean();
-        history.reverse();
-      } else {
-        history = memoryMessages.filter(m => m.room === room).slice(-150);
-      }
+      const history = await getMergedChatHistory(room, 150);
       socket.emit('load_history', history);
     } catch (error) {
       console.error("Error loading chat history:", error);
@@ -3914,6 +3940,26 @@ io.on('connection', (socket) => {
       currentTime: codexCinemaState.currentTime, 
       timestamp: codexCinemaState.lastUpdated 
     });
+  });
+
+  socket.on('request_chat_sync', async ({ room, role } = {}) => {
+    const targetRoom = room || socket.roomName || 'stealth_master_room';
+    if (!socket.rooms.has(targetRoom)) {
+      socket.join(targetRoom);
+      socket.roomName = targetRoom;
+    }
+    const existing = activeRoomUsers.get(socket.id);
+    if (existing) {
+      existing.lastHeartbeat = Date.now();
+      existing.isForeground = true;
+      if (role) existing.role = role;
+    }
+    try {
+      const history = await getMergedChatHistory(targetRoom, 150);
+      socket.emit('load_history', history);
+    } catch (err) {
+      console.error('Error in request_chat_sync:', err);
+    }
   });
 
   socket.on('send_stealth_msg', async (data, ack) => {
