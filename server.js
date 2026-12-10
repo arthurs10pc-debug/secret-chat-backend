@@ -84,6 +84,7 @@ let globalLoveBalanceState = {
   wishRequests: [],
   unlockedVouchers: [],
   deletedSlotIds: [],
+  lastChatClearedAt: 0,
   dailySlots: []
 };
 
@@ -278,6 +279,7 @@ const loveBalanceSchema = new mongoose.Schema({
   lastClearedAt: { type: Number, default: 0 },
   userLastClearedAt: { type: Number, default: 0 },
   adminLastClearedAt: { type: Number, default: 0 },
+  lastChatClearedAt: { type: Number, default: 0 },
   dailySlots: { type: Array, default: [] }
 }, { timestamps: true });
 
@@ -420,6 +422,7 @@ function persistLoveState(forceWrite = false) {
           lastClearedAt: globalLoveBalanceState.lastClearedAt || 0,
           userLastClearedAt: globalLoveBalanceState.userLastClearedAt || 0,
           adminLastClearedAt: globalLoveBalanceState.adminLastClearedAt || 0,
+          lastChatClearedAt: globalLoveBalanceState.lastChatClearedAt || 0,
           dailySlots: globalLoveBalanceState.dailySlots
         },
         { upsert: true, new: true }
@@ -451,6 +454,7 @@ async function hydrateLoveStateFromMongo() {
       if (typeof doc.lastClearedAt === 'number') globalLoveBalanceState.lastClearedAt = doc.lastClearedAt;
       if (typeof doc.userLastClearedAt === 'number') globalLoveBalanceState.userLastClearedAt = doc.userLastClearedAt;
       if (typeof doc.adminLastClearedAt === 'number') globalLoveBalanceState.adminLastClearedAt = doc.adminLastClearedAt;
+      if (typeof doc.lastChatClearedAt === 'number') globalLoveBalanceState.lastChatClearedAt = doc.lastChatClearedAt;
       if (Array.isArray(doc.wishRequests) && doc.wishRequests.length > 0) {
         const mergedWishes = [...doc.wishRequests];
         for (const r of (globalLoveBalanceState.wishRequests || [])) {
@@ -937,6 +941,50 @@ app.get('/api/chat-history', async (req, res) => {
   } catch (err) {
     console.error("Error fetching chat-history:", err);
     res.json(memoryMessages.filter(m => m.room === room).slice(-limit));
+  }
+});
+
+// Clear ONLY chat messages (memory, chat_state.json, and MongoDB Message collection)
+// WITHOUT altering Love Balance, Wishes, Vouchers, or Daily Task slots/submissions.
+async function clearChatMessagesOnly(room = '') {
+  const clearTs = Date.now();
+  // Protect past Morning / Good Night chat-message evaluations from penalizing cleared history
+  globalLoveBalanceState.lastChatClearedAt = clearTs;
+  persistLoveState();
+
+  if (room) {
+    for (let i = memoryMessages.length - 1; i >= 0; i--) {
+      if (memoryMessages[i] && memoryMessages[i].room === room) {
+        memoryMessages.splice(i, 1);
+      }
+    }
+  } else {
+    memoryMessages.length = 0;
+  }
+  persistChatMessages();
+
+  let deletedCount = 0;
+  if (mongoose.connection.readyState === 1) {
+    try {
+      const query = room ? { room } : {};
+      const result = await Message.deleteMany(query);
+      deletedCount = result?.deletedCount || 0;
+    } catch (err) {
+      console.warn('Error clearing MongoDB Message collection:', err.message);
+    }
+  }
+
+  io.emit('chat_cleared', { room: room || 'stealth_master_room', timestamp: clearTs, deletedCount });
+  return { clearedAt: clearTs, deletedCount };
+}
+
+app.post('/api/chat/clear', async (req, res) => {
+  try {
+    const room = (req.body && req.body.room) ? String(req.body.room) : '';
+    const stats = await clearChatMessagesOnly(room);
+    return res.json({ success: true, ...stats });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 
@@ -2021,8 +2069,11 @@ function evaluateRoutineAndHabitInfractions() {
     };
 
     const lastCleared = globalLoveBalanceState.lastClearedAt || 0;
+    const lastChatCleared = globalLoveBalanceState.lastChatClearedAt || 0;
     const userEffectiveClearTime = Math.max(lastCleared, globalLoveBalanceState.userLastClearedAt || 0);
     const adminEffectiveClearTime = Math.max(lastCleared, globalLoveBalanceState.adminLastClearedAt || 0);
+    const userMsgClearTime = Math.max(userEffectiveClearTime, lastChatCleared);
+    const adminMsgClearTime = Math.max(adminEffectiveClearTime, lastChatCleared);
     const clearedDateStr = userEffectiveClearTime > 0 ? new Date(userEffectiveClearTime + istOffset).toISOString().split('T')[0] : '';
     const delTxs = globalLoveBalanceState.deletedTransactionIds || [];
     const activeSlots = (memoryDailySlots || []).filter(s => s && s.isActive && !(globalLoveBalanceState.deletedSlotIds || []).includes(s.id));
@@ -2080,7 +2131,7 @@ function evaluateRoutineAndHabitInfractions() {
         const morningDeadlineMs = new Date(`${dayStr}T09:00:00+05:30`).getTime();
 
         // Dora morning check (only if deadline is after clear timestamp)
-        if (!(userEffectiveClearTime > 0 && morningDeadlineMs <= userEffectiveClearTime)) {
+        if (!(userMsgClearTime > 0 && morningDeadlineMs <= userMsgClearTime)) {
           const doraMId = `habit_morning_${dayStr}_user`;
           const hadDoraMorning = msgs.some(m => {
             if (!m || !m.timestamp) return false;
@@ -2102,7 +2153,7 @@ function evaluateRoutineAndHabitInfractions() {
         }
 
         // Darsh morning check (only if deadline is after clear timestamp)
-        if (!(adminEffectiveClearTime > 0 && morningDeadlineMs <= adminEffectiveClearTime)) {
+        if (!(adminMsgClearTime > 0 && morningDeadlineMs <= adminMsgClearTime)) {
           const darshMId = `habit_morning_${dayStr}_admin`;
           const hadDarshMorning = msgs.some(m => {
             if (!m || !m.timestamp) return false;
@@ -2125,7 +2176,7 @@ function evaluateRoutineAndHabitInfractions() {
         const nightDeadlineMs = new Date(`${nextDayStr}T05:00:00+05:30`).getTime();
 
         // Dora night check (only if deadline is after clear timestamp)
-        if (!(userEffectiveClearTime > 0 && nightDeadlineMs <= userEffectiveClearTime)) {
+        if (!(userMsgClearTime > 0 && nightDeadlineMs <= userMsgClearTime)) {
           const doraNId = `habit_night_${dayStr}_user`;
           const hadDoraNight = msgs.some(m => {
             if (!m || !m.timestamp) return false;
@@ -2149,7 +2200,7 @@ function evaluateRoutineAndHabitInfractions() {
         }
 
         // Darsh night check (only if deadline is after clear timestamp)
-        if (!(adminEffectiveClearTime > 0 && nightDeadlineMs <= adminEffectiveClearTime)) {
+        if (!(adminMsgClearTime > 0 && nightDeadlineMs <= adminMsgClearTime)) {
           const darshNId = `habit_night_${dayStr}_admin`;
           const hadDarshNight = msgs.some(m => {
             if (!m || !m.timestamp) return false;
@@ -4357,6 +4408,10 @@ io.on('connection', (socket) => {
 
   socket.on('toggle_pending', async ({ messageId, status, room }) => {
     io.to(room).emit('update_msg_status', { messageId, flaggedPending: status });
+  });
+
+  socket.on('clear_chat_messages', async ({ room } = {}) => {
+    await clearChatMessagesOnly(room || '');
   });
 
   socket.on('presence_visibility', ({ room, role, isForeground }) => {
