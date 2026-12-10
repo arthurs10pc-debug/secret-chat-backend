@@ -70,12 +70,19 @@ import('web-push').then(wp => {
 
 const pushSubscriptions = new Map(); // endpoint -> { subscription, role, email, updatedAt }
 
+const ADMIN_GMAIL = 'arthurs10pc@gmail.com';
+const HAS_REAL_MONGO_URI = Boolean(MONGO_URI && !MONGO_URI.includes('127.0.0.1:1'));
+// CRITICAL BOOT GUARD: Until MongoDB finishes hydrating LoveBalanceModel + per-Gmail UserModel,
+// NEVER allow timers, API routes, or client REQUEST_SYNC to call persistLoveState() and overwrite Atlas!
+let isMongoLoveHydrated = !HAS_REAL_MONGO_URI;
+
 let globalLoveBalanceState = {
   activeDoraEmail: '',
   loveBalance: 0,
   adminLoveBalance: 0,
   loveLedger: [],
   wishRequests: [],
+  unlockedVouchers: [],
   deletedSlotIds: [],
   dailySlots: []
 };
@@ -265,6 +272,7 @@ const loveBalanceSchema = new mongoose.Schema({
   adminLoveBalance: { type: Number, default: 0 },
   loveLedger: { type: Array, default: [] },
   wishRequests: { type: Array, default: [] },
+  unlockedVouchers: { type: Array, default: [] },
   deletedSlotIds: { type: Array, default: [] },
   deletedTransactionIds: { type: Array, default: [] },
   lastClearedAt: { type: Number, default: 0 },
@@ -353,13 +361,44 @@ async function sendWebPushNotification({ title, body, icon = '/favicon.ico', tar
   }
 }
 
-function persistLoveState() {
+function isDarshLedgerEntry(entry) {
+  if (!entry) return false;
+  return Boolean(
+    entry.target === 'admin' ||
+    (entry.description && entry.description.includes('[Darsh]')) ||
+    entry.requesterRole === 'parent' ||
+    entry.requesterRole === 'admin'
+  );
+}
+
+function mergeUniqueVouchers(...lists) {
+  const result = [];
+  const seenKeys = new Set();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const v of list) {
+      if (!v || (!v.id && !v.code && !v.title)) continue;
+      const key = (v.id || v.code || String(v.title || '')).toString().trim().toLowerCase();
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      result.push(v);
+    }
+  }
+  return result;
+}
+
+function persistLoveState(forceWrite = false) {
   if (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === 'dora@gmail.com') {
     globalLoveBalanceState.activeDoraEmail = '';
   }
   const deletedTxs = globalLoveBalanceState.deletedTransactionIds || [];
   globalLoveBalanceState.loveLedger = sanitizeLedger(globalLoveBalanceState.loveLedger).filter(item => item && !deletedTxs.includes(item.id));
+  globalLoveBalanceState.unlockedVouchers = mergeUniqueVouchers(globalLoveBalanceState.unlockedVouchers);
   syncBalancesFromLedger();
+  if (!isMongoLoveHydrated && HAS_REAL_MONGO_URI && !forceWrite) {
+    console.warn('[LoveVault] Blocked premature persistLoveState() before MongoDB hydration finished.');
+    return;
+  }
   try {
     fs.writeFileSync(LOVE_STATE_FILE, JSON.stringify(globalLoveBalanceState, null, 2), 'utf8');
   } catch (e) {
@@ -375,6 +414,7 @@ function persistLoveState() {
           adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
           loveLedger: globalLoveBalanceState.loveLedger,
           wishRequests: globalLoveBalanceState.wishRequests,
+          unlockedVouchers: globalLoveBalanceState.unlockedVouchers,
           deletedSlotIds: globalLoveBalanceState.deletedSlotIds,
           deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds,
           lastClearedAt: globalLoveBalanceState.lastClearedAt || 0,
@@ -390,11 +430,160 @@ function persistLoveState() {
   }
 }
 
+async function hydrateLoveStateFromMongo() {
+  // PHASE 1: Hydrate LoveBalanceModel & per-Gmail UserModel FIRST before any timers/messages!
+  try {
+    await UserModel.deleteMany({ email: { $in: ['dora@gmail.com', 'dora'] } }).catch(() => {});
+    memoryUsers.delete('dora@gmail.com');
+
+    const [doc, dbUsers] = await Promise.all([
+      LoveBalanceModel.findOne({ key: 'global_state' }).lean(),
+      UserModel.find({ email: { $ne: 'dora@gmail.com' } }).lean()
+    ]);
+
+    if (doc) {
+      if (Array.isArray(doc.deletedSlotIds) && doc.deletedSlotIds.length > 0) {
+        globalLoveBalanceState.deletedSlotIds = Array.from(new Set([...(globalLoveBalanceState.deletedSlotIds || []), ...doc.deletedSlotIds]));
+      }
+      if (Array.isArray(doc.deletedTransactionIds)) {
+        globalLoveBalanceState.deletedTransactionIds = Array.from(new Set([...(globalLoveBalanceState.deletedTransactionIds || []), ...doc.deletedTransactionIds]));
+      }
+      if (typeof doc.lastClearedAt === 'number') globalLoveBalanceState.lastClearedAt = doc.lastClearedAt;
+      if (typeof doc.userLastClearedAt === 'number') globalLoveBalanceState.userLastClearedAt = doc.userLastClearedAt;
+      if (typeof doc.adminLastClearedAt === 'number') globalLoveBalanceState.adminLastClearedAt = doc.adminLastClearedAt;
+      if (Array.isArray(doc.wishRequests) && doc.wishRequests.length > 0) {
+        const mergedWishes = [...doc.wishRequests];
+        for (const r of (globalLoveBalanceState.wishRequests || [])) {
+          if (r && r.id && !mergedWishes.some(w => w && w.id === r.id)) mergedWishes.push(r);
+        }
+        globalLoveBalanceState.wishRequests = mergedWishes;
+      }
+      if (Array.isArray(doc.unlockedVouchers) && doc.unlockedVouchers.length > 0) {
+        globalLoveBalanceState.unlockedVouchers = mergeUniqueVouchers(doc.unlockedVouchers, globalLoveBalanceState.unlockedVouchers);
+      }
+      if (Array.isArray(doc.dailySlots) && doc.dailySlots.length > 0) {
+        globalLoveBalanceState.dailySlots = doc.dailySlots.filter(s => s && !(globalLoveBalanceState.deletedSlotIds || []).includes(s.id));
+        memoryDailySlots = sortSlotsByTime(globalLoveBalanceState.dailySlots);
+      }
+      if (doc.activeDoraEmail && doc.activeDoraEmail.toLowerCase() !== 'dora@gmail.com') {
+        globalLoveBalanceState.activeDoraEmail = doc.activeDoraEmail.toLowerCase().trim();
+      } else {
+        globalLoveBalanceState.activeDoraEmail = '';
+      }
+    }
+
+    if (Array.isArray(dbUsers) && dbUsers.length > 0) {
+      dbUsers.forEach(u => {
+        if (u && u.email && u.email.toLowerCase() !== 'dora@gmail.com') {
+          const k = u.email.toLowerCase().trim();
+          const isAdmin = k === ADMIN_GMAIL;
+          const isDora = isAdmin ? false : (
+            Boolean(u.isDora) ||
+            (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === k)
+          );
+          memoryUsers.set(k, {
+            ...u,
+            email: k,
+            name: u.name || (isAdmin ? 'Darsh' : (u.firstName || 'User')),
+            firstName: u.firstName || (isAdmin ? 'Darsh' : 'User'),
+            fullName: u.fullName || u.originalName || u.name || '',
+            role: isAdmin ? 'parent' : 'user',
+            isAdmin,
+            isDora,
+            loveBalance: typeof u.loveBalance === 'number' ? u.loveBalance : 0,
+            loveLedger: Array.isArray(u.loveLedger) ? u.loveLedger : [],
+            redeemedWishes: Array.isArray(u.redeemedWishes) ? u.redeemedWishes : [],
+            unlockedVouchers: Array.isArray(u.unlockedVouchers) ? u.unlockedVouchers : []
+          });
+        }
+      });
+    }
+
+    if (!globalLoveBalanceState.activeDoraEmail) {
+      const activeDora = Array.from(memoryUsers.values()).find(u => !u.isAdmin && u.isDora);
+      if (activeDora) {
+        globalLoveBalanceState.activeDoraEmail = activeDora.email;
+      }
+    }
+
+    if (globalLoveBalanceState.activeDoraEmail) {
+      const dEmail = globalLoveBalanceState.activeDoraEmail.toLowerCase().trim();
+      const dUser = memoryUsers.get(dEmail);
+      if (dUser) {
+        dUser.isDora = true;
+        memoryUsers.set(dEmail, dUser);
+      }
+      await UserModel.updateOne({ email: dEmail }, { $set: { isDora: true } }).catch(() => {});
+      await UserModel.updateMany({ email: { $nin: [dEmail, ADMIN_GMAIL] } }, { $set: { isDora: false } }).catch(() => {});
+    }
+
+    // Union-merge global_state ledger + Darsh per-Gmail vault + Dora per-Gmail vault (honoring deletedTransactionIds)
+    const activeDelTxs = globalLoveBalanceState.deletedTransactionIds || [];
+    const darshVault = memoryUsers.get(ADMIN_GMAIL);
+    const doraVault = globalLoveBalanceState.activeDoraEmail ? memoryUsers.get(globalLoveBalanceState.activeDoraEmail.toLowerCase()) : null;
+
+    const candidateEntries = [
+      ...(Array.isArray(doc?.loveLedger) ? doc.loveLedger : []),
+      ...(Array.isArray(darshVault?.loveLedger) ? darshVault.loveLedger : []),
+      ...(Array.isArray(darshVault?.redeemedWishes) ? darshVault.redeemedWishes : []),
+      ...(Array.isArray(doraVault?.loveLedger) ? doraVault.loveLedger : []),
+      ...(Array.isArray(doraVault?.redeemedWishes) ? doraVault.redeemedWishes : [])
+    ];
+    if (candidateEntries.length > 0) {
+      globalLoveBalanceState.loveLedger = sanitizeLedger(candidateEntries).filter(item => item && !activeDelTxs.includes(item.id));
+    }
+
+    // Guarantee any APPROVED wishRequest also has its redeem entry in loveLedger (unless explicitly deleted)
+    for (const reqItem of (globalLoveBalanceState.wishRequests || [])) {
+      if (!reqItem || reqItem.status !== 'APPROVED') continue;
+      const wishTxId = 'lb_wish_' + reqItem.id;
+      if (activeDelTxs.includes(wishTxId)) continue;
+      const exists = (globalLoveBalanceState.loveLedger || []).some(e =>
+        e && (e.id === wishTxId || (e.type === 'redeem' && e.wishTitle === reqItem.wishTitle && e.target === (reqItem.requesterRole || 'user')))
+      );
+      if (!exists) {
+        globalLoveBalanceState.loveLedger = [{
+          id: wishTxId,
+          sl: 1,
+          target: reqItem.requesterRole || 'user',
+          description: `[${reqItem.requesterName || (reqItem.requesterRole === 'admin' ? 'Darsh' : 'Dora')}] Redeemed: ${reqItem.wishTitle}`,
+          earnedAt: reqItem.requestedAt || getNowIstEarnedAt(),
+          points: -Math.abs(Number(reqItem.wishCost || 0)),
+          type: 'redeem',
+          remarks: `Redeemed: ${reqItem.wishTitle}`,
+          status: 'Redeemed',
+          wishTitle: reqItem.wishTitle,
+          wishIcon: reqItem.wishIcon || '🎁',
+          wishCost: Math.abs(Number(reqItem.wishCost || 0)),
+          fulfillmentStatus: 'Pending',
+          approvedBy: reqItem.targetName || 'Partner'
+        }, ...(globalLoveBalanceState.loveLedger || [])];
+      }
+    }
+
+    globalLoveBalanceState.unlockedVouchers = mergeUniqueVouchers(
+      doc?.unlockedVouchers,
+      darshVault?.unlockedVouchers,
+      doraVault?.unlockedVouchers,
+      globalLoveBalanceState.unlockedVouchers
+    );
+
+    isMongoLoveHydrated = true;
+    syncBalancesFromLedger();
+    persistLoveState(true);
+    syncAllUsersLoveData();
+    console.log("Synchronized Love Balance from MongoDB: Dora ₹", globalLoveBalanceState.loveBalance, "| Darsh ₹", globalLoveBalanceState.adminLoveBalance);
+  } catch (err) {
+    console.warn("Error reading Love Balance from MongoDB:", err);
+  }
+}
+
 mongoose.connect(MONGO_URI)
   .then(async () => {
     console.log("Connected to MongoDB successfully.");
+    await hydrateLoveStateFromMongo();
     try {
-      // Pre-load past 30 days messages & submissions so habit evaluation and history are 100% accurate
+      // PHASE 2: Pre-load past 30 days messages & submissions AFTER Love Vaults are safely hydrated!
       const past30Days = new Date(Date.now() - 30 * 86400000);
       const dbMsgs = await Message.find({ timestamp: { $gte: past30Days } }).lean();
       if (Array.isArray(dbMsgs) && dbMsgs.length > 0) {
@@ -406,114 +595,17 @@ mongoose.connect(MONGO_URI)
         memoryDailySubmissions.length = 0;
         memoryDailySubmissions.push(...dbSubs);
       }
-
-      const doc = await LoveBalanceModel.findOne({ key: 'global_state' });
-      if (doc) {
-        if (Array.isArray(doc.deletedSlotIds) && doc.deletedSlotIds.length > 0) {
-          const mergedDeleted = Array.from(new Set([...(globalLoveBalanceState.deletedSlotIds || []), ...doc.deletedSlotIds]));
-          globalLoveBalanceState.deletedSlotIds = mergedDeleted;
-        }
-        if (Array.isArray(doc.deletedTransactionIds)) {
-          globalLoveBalanceState.deletedTransactionIds = Array.from(new Set([...(globalLoveBalanceState.deletedTransactionIds || []), ...doc.deletedTransactionIds]));
-        }
-        if (typeof doc.lastClearedAt === 'number') {
-          globalLoveBalanceState.lastClearedAt = doc.lastClearedAt;
-        }
-        if (typeof doc.userLastClearedAt === 'number') {
-          globalLoveBalanceState.userLastClearedAt = doc.userLastClearedAt;
-        }
-        if (typeof doc.adminLastClearedAt === 'number') {
-          globalLoveBalanceState.adminLastClearedAt = doc.adminLastClearedAt;
-        }
-        if (Array.isArray(doc.loveLedger)) {
-          const activeDelTxs = globalLoveBalanceState.deletedTransactionIds || [];
-          globalLoveBalanceState.loveLedger = sanitizeLedger(doc.loveLedger).filter(item => item && !activeDelTxs.includes(item.id));
-        }
-        if (Array.isArray(doc.wishRequests) && doc.wishRequests.length > 0) {
-          const mergedWishes = [...doc.wishRequests];
-          for (const r of (globalLoveBalanceState.wishRequests || [])) {
-            if (!mergedWishes.some(w => w && w.id === r.id)) mergedWishes.push(r);
-          }
-          globalLoveBalanceState.wishRequests = mergedWishes;
-        }
-        if (Array.isArray(doc.dailySlots) && doc.dailySlots.length > 0) {
-          globalLoveBalanceState.dailySlots = doc.dailySlots.filter(s => s && !(globalLoveBalanceState.deletedSlotIds || []).includes(s.id));
-          memoryDailySlots = sortSlotsByTime(globalLoveBalanceState.dailySlots);
-        }
-        if (doc.activeDoraEmail && doc.activeDoraEmail.toLowerCase() !== 'dora@gmail.com') {
-          globalLoveBalanceState.activeDoraEmail = doc.activeDoraEmail;
-        } else {
-          globalLoveBalanceState.activeDoraEmail = '';
-        }
-        syncBalancesFromLedger();
-        persistLoveState();
-        syncActiveDoraUserBalance();
-        console.log("Synchronized Love Balance from MongoDB: Dora ₹", globalLoveBalanceState.loveBalance, "| Darsh ₹", globalLoveBalanceState.adminLoveBalance);
-      }
-
-      // Permanently purge mock/demo account 'dora@gmail.com' from Mongo
-      await UserModel.deleteMany({ email: { $in: ['dora@gmail.com', 'dora'] } }).catch(() => {});
-      memoryUsers.delete('dora@gmail.com');
-      if (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === 'dora@gmail.com') {
-        globalLoveBalanceState.activeDoraEmail = '';
-      }
-
-      // Preload all registered users from MongoDB into memoryUsers (excluding any demo id)
-      const dbUsers = await UserModel.find({ email: { $ne: 'dora@gmail.com' } }).lean();
-      if (Array.isArray(dbUsers) && dbUsers.length > 0) {
-        dbUsers.forEach(u => {
-          if (u && u.email && u.email.toLowerCase() !== 'dora@gmail.com') {
-            const k = u.email.toLowerCase();
-            const isAdmin = k === 'arthurs10pc@gmail.com';
-            const isDora = isAdmin ? false : (
-              Boolean(u.isDora) || 
-              (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail.toLowerCase() === k)
-            );
-            memoryUsers.set(k, {
-              ...u,
-              email: k,
-              name: u.name || (isAdmin ? 'Darsh' : (u.firstName || 'User')),
-              firstName: u.firstName || (isAdmin ? 'Darsh' : 'User'),
-              fullName: u.fullName || u.originalName || u.name || '',
-              role: isAdmin ? 'parent' : 'user',
-              isAdmin,
-              isDora,
-              loveBalance: typeof u.loveBalance === 'number' ? u.loveBalance : 0,
-              loveLedger: Array.isArray(u.loveLedger) ? u.loveLedger : []
-            });
-          }
-        });
-      }
-
-      if (globalLoveBalanceState.activeDoraEmail) {
-        const dEmail = globalLoveBalanceState.activeDoraEmail.toLowerCase();
-        const dUser = memoryUsers.get(dEmail);
-        if (dUser) {
-          dUser.isDora = true;
-          memoryUsers.set(dEmail, dUser);
-        }
-        await UserModel.updateOne({ email: dEmail }, { $set: { isDora: true } }).catch(() => {});
-        await UserModel.updateMany({ email: { $nin: [dEmail, 'arthurs10pc@gmail.com'] } }, { $set: { isDora: false } }).catch(() => {});
-      } else {
-        const activeDora = Array.from(memoryUsers.values()).find(u => !u.isAdmin && u.isDora);
-        if (activeDora) {
-          globalLoveBalanceState.activeDoraEmail = activeDora.email;
-          if (typeof activeDora.loveBalance === 'number') {
-            globalLoveBalanceState.loveBalance = activeDora.loveBalance;
-          }
-          if (Array.isArray(activeDora.loveLedger) && activeDora.loveLedger.length > 0) {
-            const adminTxs = (globalLoveBalanceState.loveLedger || []).filter(e => e && (e.target === 'admin' || (e.description && e.description.includes('[Darsh]'))));
-            globalLoveBalanceState.loveLedger = sanitizeLedger([...activeDora.loveLedger, ...adminTxs]);
-          }
-          persistLoveState();
-        }
-      }
     } catch (err) {
-      console.warn("Error reading Love Balance from MongoDB:", err);
+      console.warn("Error pre-loading messages/submissions from MongoDB:", err);
     }
     await seedDefaultSlotsIfEmpty();
   })
-  .catch((err) => console.log("MongoDB connection fallback to memory:", err.message));
+  .catch((err) => {
+    if (!HAS_REAL_MONGO_URI) {
+      isMongoLoveHydrated = true;
+    }
+    console.log("MongoDB connection fallback to memory:", err.message);
+  });
 
 const messageSchema = new mongoose.Schema({
   room: { type: String, required: true },
@@ -861,6 +953,8 @@ const userSchema = new mongoose.Schema({
   assignedBy: { type: String, default: '' },
   loveBalance: { type: Number, default: 0 },
   loveLedger: { type: Array, default: [] },
+  redeemedWishes: { type: Array, default: [] },
+  unlockedVouchers: { type: Array, default: [] },
   lastLogin: { type: Date, default: Date.now }
 });
 
@@ -1177,9 +1271,59 @@ async function switchActiveDora(cleanEmail, isDora = true, adminEmail = 'arthurs
   return { success: true, user, balance: globalLoveBalanceState.loveBalance };
 }
 
-function syncActiveDoraUserBalance() {
+function syncAllUsersLoveData() {
+  if (!isMongoLoveHydrated && HAS_REAL_MONGO_URI) return;
+
+  const fullLedger = globalLoveBalanceState.loveLedger || [];
+  const darshLedger = fullLedger.filter(e => e && isDarshLedgerEntry(e));
+  const doraLedger = fullLedger.filter(e => e && !isDarshLedgerEntry(e));
+  const darshRedeemed = darshLedger.filter(e => e.type === 'redeem' || e.status === 'Redeemed');
+  const doraRedeemed = doraLedger.filter(e => e.type === 'redeem' || e.status === 'Redeemed');
+  const allVouchers = globalLoveBalanceState.unlockedVouchers || [];
+  const darshVouchers = allVouchers.filter(v => v && (v.openerRole === 'parent' || v.openerRole === 'admin' || v.unlockedBy === 'Darsh'));
+  const doraVouchers = allVouchers.filter(v => v && !(v.openerRole === 'parent' || v.openerRole === 'admin' || v.unlockedBy === 'Darsh'));
+
+  // 1. Always sync Darsh's per-Gmail vault (arthurs10pc@gmail.com)
+  let adminUser = memoryUsers.get(ADMIN_GMAIL);
+  if (!adminUser) {
+    adminUser = {
+      email: ADMIN_GMAIL,
+      name: 'Darsh',
+      firstName: 'Darsh',
+      role: 'parent',
+      isAdmin: true,
+      isDora: false,
+      loveBalance: globalLoveBalanceState.adminLoveBalance,
+      loveLedger: darshLedger,
+      redeemedWishes: darshRedeemed,
+      unlockedVouchers: darshVouchers
+    };
+    memoryUsers.set(ADMIN_GMAIL, adminUser);
+  } else {
+    adminUser.loveBalance = globalLoveBalanceState.adminLoveBalance;
+    adminUser.loveLedger = darshLedger;
+    adminUser.redeemedWishes = darshRedeemed;
+    adminUser.unlockedVouchers = darshVouchers;
+  }
+  if (mongoose.connection.readyState === 1) {
+    UserModel.findOneAndUpdate(
+      { email: ADMIN_GMAIL },
+      {
+        $set: {
+          loveBalance: globalLoveBalanceState.adminLoveBalance,
+          loveLedger: darshLedger,
+          redeemedWishes: darshRedeemed,
+          unlockedVouchers: darshVouchers
+        },
+        $setOnInsert: { name: 'Darsh', firstName: 'Darsh', role: 'parent', isDora: false }
+      },
+      { upsert: true }
+    ).catch(() => {});
+  }
+
+  // 2. Sync active Dora's per-Gmail vault
   const activeEmail = (globalLoveBalanceState.activeDoraEmail || '').toLowerCase().trim();
-  if (!activeEmail || activeEmail === 'dora@gmail.com') return;
+  if (!activeEmail || activeEmail === 'dora@gmail.com' || activeEmail === ADMIN_GMAIL) return;
   let doraUser = memoryUsers.get(activeEmail);
   if (!doraUser) {
     doraUser = {
@@ -1190,20 +1334,35 @@ function syncActiveDoraUserBalance() {
       isAdmin: false,
       isDora: true,
       loveBalance: globalLoveBalanceState.loveBalance,
-      loveLedger: []
+      loveLedger: doraLedger,
+      redeemedWishes: doraRedeemed,
+      unlockedVouchers: doraVouchers
     };
     memoryUsers.set(activeEmail, doraUser);
+  } else {
+    doraUser.loveBalance = globalLoveBalanceState.loveBalance;
+    doraUser.loveLedger = doraLedger;
+    doraUser.redeemedWishes = doraRedeemed;
+    doraUser.unlockedVouchers = doraVouchers;
   }
-  const userLedger = (globalLoveBalanceState.loveLedger || []).filter(e => e && e.target !== 'admin' && !(e.description && e.description.includes('[Darsh]')));
-  doraUser.loveBalance = globalLoveBalanceState.loveBalance;
-  doraUser.loveLedger = userLedger;
   if (mongoose.connection.readyState === 1) {
     UserModel.findOneAndUpdate(
       { email: activeEmail },
-      { $set: { loveBalance: globalLoveBalanceState.loveBalance, loveLedger: userLedger } },
+      {
+        $set: {
+          loveBalance: globalLoveBalanceState.loveBalance,
+          loveLedger: doraLedger,
+          redeemedWishes: doraRedeemed,
+          unlockedVouchers: doraVouchers
+        }
+      },
       { upsert: true }
     ).catch(() => {});
   }
+}
+
+function syncActiveDoraUserBalance() {
+  return syncAllUsersLoveData();
 }
 
 app.post('/api/user/sync-state', async (req, res) => {
@@ -1389,7 +1548,6 @@ app.post('/api/admin/delete-user', async (req, res) => {
 
 app.get('/api/auth/users-directory', async (req, res) => {
   try {
-    evaluateRoutineAndHabitInfractions();
     const directory = await getUsersDirectoryData();
     return res.json({ success: true, ...directory });
   } catch (e) {
@@ -1399,9 +1557,19 @@ app.get('/api/auth/users-directory', async (req, res) => {
 
 app.post('/api/love-balance/evaluate', (req, res) => {
   try {
+    if (!isMongoLoveHydrated) {
+      return res.json({
+        success: true,
+        hydrated: false,
+        loveBalance: globalLoveBalanceState.loveBalance,
+        adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
+        loveLedger: globalLoveBalanceState.loveLedger
+      });
+    }
     evaluateRoutineAndHabitInfractions();
     return res.json({
       success: true,
+      hydrated: true,
       loveBalance: globalLoveBalanceState.loveBalance,
       adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
       loveLedger: globalLoveBalanceState.loveLedger
@@ -1795,6 +1963,7 @@ function broadcastPresence(room) {
 }
 
 function evaluateRoutineAndHabitInfractions() {
+  if (!isMongoLoveHydrated) return;
   try {
     const now = new Date();
     // Indian Standard Time (UTC+5:30)
@@ -2167,7 +2336,7 @@ setTimeout(evaluateRoutineAndHabitInfractions, 3000);
 
 // Bandwidth-safe 30-second authoritative sync heartbeat broadcast (without heavy base64 images)
 setInterval(() => {
-  if (io.engine.clientsCount === 0) return;
+  if (!isMongoLoveHydrated || io.engine.clientsCount === 0) return;
 
   const activeDeleted = globalLoveBalanceState.deletedSlotIds || [];
   // Ensure ledger is clean and mathematical totals reflect reality
@@ -2182,6 +2351,7 @@ setInterval(() => {
   memoryDailySlots = broadcastSlots;
 
   io.emit('love_balance_heartbeat_sync', {
+    hydrated: true,
     activeDoraEmail: (globalLoveBalanceState.activeDoraEmail && globalLoveBalanceState.activeDoraEmail !== 'dora@gmail.com') ? globalLoveBalanceState.activeDoraEmail : '',
     loveBalance: globalLoveBalanceState.loveBalance,
     adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
@@ -2189,6 +2359,7 @@ setInterval(() => {
     currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
     loveLedger: globalLoveBalanceState.loveLedger,
     wishRequests: globalLoveBalanceState.wishRequests,
+    unlockedVouchers: globalLoveBalanceState.unlockedVouchers || [],
     dailySlots: broadcastSlots,
     deletedSlotIds: activeDeleted,
     deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
@@ -2551,12 +2722,14 @@ io.on('connection', (socket) => {
 
     socket.emit('love_balance_broadcast', {
       action: 'SYNC_STATE_RESPONSE',
+      hydrated: isMongoLoveHydrated,
       loveBalance: globalLoveBalanceState.loveBalance,
       adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
       currentLoveBalance: globalLoveBalanceState.loveBalance,
       currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
       loveLedger: globalLoveBalanceState.loveLedger,
       wishRequests: globalLoveBalanceState.wishRequests,
+      unlockedVouchers: globalLoveBalanceState.unlockedVouchers || [],
       deletedSlotIds: activeDeleted,
       dailySlots: activeSlots
     });
@@ -3122,6 +3295,25 @@ io.on('connection', (socket) => {
       syncActiveDoraUserBalance();
       data.newEntry = newEntry;
     } else if (data.action === 'REQUEST_SYNC') {
+      if (!isMongoLoveHydrated) {
+        socket.emit('love_balance_broadcast', {
+          action: 'SYNC_STATE_RESPONSE',
+          hydrated: false,
+          loveBalance: globalLoveBalanceState.loveBalance,
+          adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
+          currentLoveBalance: globalLoveBalanceState.loveBalance,
+          currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
+          loveLedger: globalLoveBalanceState.loveLedger,
+          wishRequests: globalLoveBalanceState.wishRequests,
+          unlockedVouchers: globalLoveBalanceState.unlockedVouchers || [],
+          dailySlots: [],
+          deletedSlotIds: globalLoveBalanceState.deletedSlotIds || [],
+          deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
+          lastClearedAt: globalLoveBalanceState.lastClearedAt || 0,
+          serverTimestamp: Date.now()
+        });
+        return;
+      }
       evaluateRoutineAndHabitInfractions();
       if (Array.isArray(data.deletedSlotIds) && data.deletedSlotIds.length > 0) {
         globalLoveBalanceState.deletedSlotIds = Array.from(new Set([
@@ -3135,6 +3327,9 @@ io.on('connection', (socket) => {
           ...data.deletedTransactionIds
         ]));
       }
+      if (Array.isArray(data.clientVouchers) && data.clientVouchers.length > 0) {
+        globalLoveBalanceState.unlockedVouchers = mergeUniqueVouchers(globalLoveBalanceState.unlockedVouchers, data.clientVouchers);
+      }
       const activeDeleted = globalLoveBalanceState.deletedSlotIds || [];
       const delTxs = globalLoveBalanceState.deletedTransactionIds || [];
       
@@ -3142,16 +3337,19 @@ io.on('connection', (socket) => {
       globalLoveBalanceState.loveLedger = sanitizeLedger(globalLoveBalanceState.loveLedger).filter(e => e && !delTxs.includes(e.id));
       syncBalancesFromLedger();
       persistLoveState();
+      syncAllUsersLoveData();
 
       // Immediately respond with authoritative master state to the requesting client
       socket.emit('love_balance_broadcast', {
         action: 'SYNC_STATE_RESPONSE',
+        hydrated: true,
         loveBalance: globalLoveBalanceState.loveBalance,
         adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
         currentLoveBalance: globalLoveBalanceState.loveBalance,
         currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
         loveLedger: globalLoveBalanceState.loveLedger,
         wishRequests: globalLoveBalanceState.wishRequests,
+        unlockedVouchers: globalLoveBalanceState.unlockedVouchers || [],
         dailySlots: (memoryDailySlots || []).filter(s => s && !activeDeleted.includes(s.id)),
         deletedSlotIds: activeDeleted,
         deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
@@ -3314,12 +3512,43 @@ io.on('connection', (socket) => {
     } else if (data.action === 'WISH_REQUEST' && data.wishRequest) {
       globalLoveBalanceState.wishRequests = [data.wishRequest, ...globalLoveBalanceState.wishRequests.filter(r => r.id !== data.wishRequest.id)];
       persistLoveState();
+      syncAllUsersLoveData();
     } else if (data.action === 'WISH_APPROVED' && data.wishRequest) {
-      globalLoveBalanceState.wishRequests = globalLoveBalanceState.wishRequests.map(r => r.id === data.wishRequest.id ? { ...r, status: 'APPROVED' } : r);
+      const req = data.wishRequest;
+      globalLoveBalanceState.wishRequests = globalLoveBalanceState.wishRequests.map(r => r.id === req.id ? { ...r, status: 'APPROVED' } : r);
+      const wishTxId = 'lb_wish_' + req.id;
+      const delTxs = globalLoveBalanceState.deletedTransactionIds || [];
+      const reqTarget = req.requesterRole === 'admin' || req.requesterRole === 'parent' ? 'admin' : 'user';
+      if (!delTxs.includes(wishTxId)) {
+        const exists = (globalLoveBalanceState.loveLedger || []).some(e =>
+          e && (e.id === wishTxId || (e.type === 'redeem' && e.wishTitle === req.wishTitle && e.target === reqTarget && e.earnedAt === req.requestedAt))
+        );
+        if (!exists) {
+          const redeemEntry = {
+            id: wishTxId,
+            sl: 1,
+            target: reqTarget,
+            description: `[${req.requesterName || (reqTarget === 'admin' ? 'Darsh' : 'Dora')}] Redeemed: ${req.wishTitle}`,
+            earnedAt: req.requestedAt || getNowIstEarnedAt(),
+            points: -Math.abs(Number(req.wishCost || 0)),
+            type: 'redeem',
+            remarks: `Redeemed: ${req.wishTitle}`,
+            status: 'Redeemed',
+            wishTitle: req.wishTitle,
+            wishIcon: req.wishIcon || '🎁',
+            wishCost: Math.abs(Number(req.wishCost || 0)),
+            fulfillmentStatus: 'Pending',
+            approvedBy: req.targetName || (reqTarget === 'admin' ? 'Dora' : 'Darsh')
+          };
+          globalLoveBalanceState.loveLedger = [redeemEntry, ...(globalLoveBalanceState.loveLedger || [])];
+        }
+      }
       persistLoveState();
+      syncAllUsersLoveData();
     } else if (data.action === 'WISH_DECLINED' && data.wishRequest) {
       globalLoveBalanceState.wishRequests = globalLoveBalanceState.wishRequests.map(r => r.id === data.wishRequest.id ? { ...r, status: 'DECLINED' } : r);
       persistLoveState();
+      syncAllUsersLoveData();
     } else if (data.action === 'TOGGLE_FULFILLMENT') {
       globalLoveBalanceState.loveLedger = globalLoveBalanceState.loveLedger.map(item => {
         if (item.id === data.wishId) {
@@ -3329,10 +3558,91 @@ io.on('connection', (socket) => {
         return item;
       });
       persistLoveState();
+      syncAllUsersLoveData();
+    } else if (data.action === 'SYNC_UNLOCKED_VOUCHERS' && Array.isArray(data.vouchers)) {
+      if (data.replaceAll === true) {
+        globalLoveBalanceState.unlockedVouchers = mergeUniqueVouchers(data.vouchers);
+      } else {
+        globalLoveBalanceState.unlockedVouchers = mergeUniqueVouchers(data.vouchers, globalLoveBalanceState.unlockedVouchers);
+      }
+      persistLoveState();
+      syncAllUsersLoveData();
+    } else if (data.action === 'DELETE_UNLOCKED_VOUCHERS' && Array.isArray(data.voucherIds)) {
+      const delIds = new Set(data.voucherIds.map(String));
+      globalLoveBalanceState.unlockedVouchers = (globalLoveBalanceState.unlockedVouchers || []).filter(v => v && !delIds.has(String(v.id)));
+      persistLoveState();
+      syncAllUsersLoveData();
+    } else if (data.action === 'RESTORE_REDEEMED_WISH' && data.wishTitle) {
+      const target = (data.target === 'user') ? 'user' : 'admin';
+      const targetLabel = target === 'admin' ? 'Darsh' : 'Dora';
+      const wishTitle = String(data.wishTitle).trim();
+      const wishIcon = String(data.wishIcon || '🎁');
+      const cost = Math.max(0, parseFloat(data.wishCost) || 0);
+      const keepBalanceUnchanged = data.keepBalanceUnchanged !== false;
+      const fulfillmentStatus = data.fulfillmentStatus === 'Fulfilled' ? 'Fulfilled' : 'Pending';
+      const ts = Date.now();
+      const earnedAt = data.redeemedAt || getNowIstEarnedAt();
+      const reqId = 'restored_' + ts;
+
+      const restoredWishEntry = {
+        id: 'lb_wish_' + reqId,
+        sl: 1,
+        target,
+        description: `[${targetLabel}] Redeemed: ${wishTitle}`,
+        earnedAt,
+        points: -cost,
+        type: 'redeem',
+        remarks: `Redeemed: ${wishTitle}`,
+        status: 'Redeemed',
+        wishTitle,
+        wishIcon,
+        wishCost: cost,
+        fulfillmentStatus,
+        approvedBy: target === 'admin' ? 'Dora' : 'Darsh',
+        restoredAt: ts
+      };
+
+      const restoredWishReq = {
+        id: reqId,
+        wishId: reqId,
+        wishTitle,
+        wishIcon,
+        wishCost: cost,
+        requesterRole: target,
+        requesterName: targetLabel,
+        targetRole: target === 'admin' ? 'user' : 'parent',
+        targetName: target === 'admin' ? 'Dora' : 'Darsh',
+        status: 'APPROVED',
+        requestedAt: earnedAt,
+        restored: true
+      };
+
+      const entriesToAdd = [restoredWishEntry];
+      if (keepBalanceUnchanged && cost > 0) {
+        entriesToAdd.push({
+          id: 'lb_offset_' + reqId,
+          sl: 2,
+          target,
+          description: `[${targetLabel}] Balance Preserved for Restored Wish`,
+          earnedAt,
+          expireDate: '',
+          points: cost,
+          type: 'credit',
+          remarks: `Kept current balance unchanged while restoring "${wishTitle}"`,
+          status: 'Confirmed',
+          isPreservationOffset: true
+        });
+      }
+
+      globalLoveBalanceState.loveLedger = [...entriesToAdd, ...(globalLoveBalanceState.loveLedger || [])];
+      globalLoveBalanceState.wishRequests = [restoredWishReq, ...(globalLoveBalanceState.wishRequests || [])];
+      persistLoveState();
+      syncAllUsersLoveData();
     }
 
     const payload = {
       ...data,
+      hydrated: isMongoLoveHydrated,
       originSocketId: socket.id,
       loveBalance: globalLoveBalanceState.loveBalance,
       adminLoveBalance: globalLoveBalanceState.adminLoveBalance,
@@ -3340,6 +3650,7 @@ io.on('connection', (socket) => {
       currentAdminLoveBalance: globalLoveBalanceState.adminLoveBalance,
       loveLedger: globalLoveBalanceState.loveLedger,
       wishRequests: globalLoveBalanceState.wishRequests,
+      unlockedVouchers: globalLoveBalanceState.unlockedVouchers || [],
       deletedTransactionIds: globalLoveBalanceState.deletedTransactionIds || [],
       lastClearedAt: globalLoveBalanceState.lastClearedAt || 0,
       serverTimestamp: Date.now()
