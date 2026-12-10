@@ -75,6 +75,7 @@ const HAS_REAL_MONGO_URI = Boolean(MONGO_URI && !MONGO_URI.includes('127.0.0.1:1
 // CRITICAL BOOT GUARD: Until MongoDB finishes hydrating LoveBalanceModel + per-Gmail UserModel,
 // NEVER allow timers, API routes, or client REQUEST_SYNC to call persistLoveState() and overwrite Atlas!
 let isMongoLoveHydrated = !HAS_REAL_MONGO_URI;
+let lastMongoBootError = '';
 
 let globalLoveBalanceState = {
   activeDoraEmail: '',
@@ -578,12 +579,14 @@ async function hydrateLoveStateFromMongo() {
     syncAllUsersLoveData();
     console.log("Synchronized Love Balance from MongoDB: Dora ₹", globalLoveBalanceState.loveBalance, "| Darsh ₹", globalLoveBalanceState.adminLoveBalance);
   } catch (err) {
+    lastMongoBootError = 'HydrateError: ' + (err && err.message ? err.message : String(err));
     console.warn("Error reading Love Balance from MongoDB:", err);
   }
 }
 
 mongoose.connect(MONGO_URI)
   .then(async () => {
+    lastMongoBootError = '';
     console.log("Connected to MongoDB successfully.");
     await hydrateLoveStateFromMongo();
     try {
@@ -605,6 +608,7 @@ mongoose.connect(MONGO_URI)
     await seedDefaultSlotsIfEmpty();
   })
   .catch((err) => {
+    lastMongoBootError = 'ConnectError: ' + (err && err.message ? err.message : String(err));
     if (!HAS_REAL_MONGO_URI) {
       isMongoLoveHydrated = true;
     }
@@ -4627,7 +4631,14 @@ io.on('connection', (socket) => {
 });
 
 app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', uptime: Math.floor(process.uptime()), timestamp: Date.now() });
+  res.status(200).json({
+    status: 'ok',
+    uptime: Math.floor(process.uptime()),
+    hydrated: isMongoLoveHydrated,
+    mongoReadyState: mongoose.connection.readyState,
+    mongoError: lastMongoBootError || null,
+    timestamp: Date.now()
+  });
 });
 
 const PORT = process.env.PORT || 5000;
