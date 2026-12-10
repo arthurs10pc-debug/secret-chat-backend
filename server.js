@@ -580,6 +580,7 @@ async function hydrateLoveStateFromMongo() {
     console.log("Synchronized Love Balance from MongoDB: Dora ₹", globalLoveBalanceState.loveBalance, "| Darsh ₹", globalLoveBalanceState.adminLoveBalance);
   } catch (err) {
     lastMongoBootError = 'HydrateError: ' + (err && err.message ? err.message : String(err));
+    isMongoLoveHydrated = true;
     console.warn("Error reading Love Balance from MongoDB:", err);
   }
 }
@@ -609,9 +610,7 @@ mongoose.connect(MONGO_URI)
   })
   .catch((err) => {
     lastMongoBootError = 'ConnectError: ' + (err && err.message ? err.message : String(err));
-    if (!HAS_REAL_MONGO_URI) {
-      isMongoLoveHydrated = true;
-    }
+    isMongoLoveHydrated = true;
     console.log("MongoDB connection fallback to memory:", err.message);
   });
 
@@ -3384,6 +3383,11 @@ io.on('connection', (socket) => {
       }
       if (Array.isArray(data.clientVouchers) && data.clientVouchers.length > 0) {
         globalLoveBalanceState.unlockedVouchers = mergeUniqueVouchers(globalLoveBalanceState.unlockedVouchers, data.clientVouchers);
+      }
+      // Ephemeral restart recovery: if server started fresh with empty ledger & no explicit clear, recover valid entries from client cache
+      if ((globalLoveBalanceState.loveLedger || []).length === 0 && !(globalLoveBalanceState.lastClearedAt > 0) && Array.isArray(data.clientLoveLedger) && data.clientLoveLedger.length > 0) {
+        const curDelTxs = globalLoveBalanceState.deletedTransactionIds || [];
+        globalLoveBalanceState.loveLedger = sanitizeLedger(data.clientLoveLedger).filter(e => e && !curDelTxs.includes(e.id));
       }
       const activeDeleted = globalLoveBalanceState.deletedSlotIds || [];
       const delTxs = globalLoveBalanceState.deletedTransactionIds || [];
